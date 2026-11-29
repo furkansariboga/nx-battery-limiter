@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Asil
+//! charge-limiter: a tiny background sysmodule that stops charging the
+//! battery once it reaches a user-set percentage (20..=100).
+//!
+//! The only unsafe code is the static heap hand-off required by the runtime.
+//! Everything else is safe Rust on top of the `nx` crate.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+#[macro_use]
+extern crate nx;
+
+use core::panic;
+use nx::diag::abort;
+use nx::fs;
+use nx::service;
+use nx::svc;
+use nx::util;
+
+mod config;
+mod logic;
+#[cfg(feature = "log")]
+mod logger;
+mod psm;
+
+/// Logs an event to the SD card, but only in `--features log` builds and
+/// only when the overlay's "Debug log" switch is on. Compiles to nothing
+/// otherwise, so the default build carries no formatting code.
+macro_rules! log_event {
+    ($cfg:expr, $($arg:tt)*) => {{
+        #[cfg(feature = "log")]
+        {
+            if $cfg.log {
+                crate::logger::write(format_args!($($arg)*));
+            }
+        }
+    }};
+}
+
+use logic::{CalibEvent, Config, Limiter, Reading, SaveRetry};
+use psm::{IChargeControlClient, PsmCharge};
+
+rrt0_define_module_name!("charge-limiter");
+
+/// The whole heap of the process. Only the SD card mount table and short
+/// path strings live here (well under 2 KiB), so 16 KiB is a wide margin.
+/// The log build gets more for its file handles.
+#[cfg(not(feature = "log"))]
+const HEAP_SIZE: usize = 0x4000;
+#[cfg(feature = "log")]
+const HEAP_SIZE: usize = 0x8000;
+static mut HEAP: [u8; HEAP_SIZE] = [0; HEAP_SIZE];
+
+#[unsafe(no_mangle)]
+#[allow(static_mut_refs)]
+pub fn initialize_heap(_hbl_heap: util::PointerAndSize) -> util::PointerAndSize {
+    // SAFETY: called exactly once by the runtime before anything allocates;
+    // nothing else ever touches HEAP.
+    util::PointerAndSize::new(&raw mut HEAP as *mut u8, HEAP_SIZE)
+}
+
+/// How often we check the battery and config. Charge moves ~1% per minute at
+/// most, so 5 s is plenty precise while costing next to nothing.
+const POLL_NS: i64 = 5_000_000_000;
+/// One poll in system ticks (19.2 MHz).
+const POLL_TICKS: u64 = 5 * 19_200_000;
+/// psm reads that take longer than this (1 s) most likely spanned a sleep.
+const READ_SPAN_TICKS: u64 = 19_200_000;
+
+#[unsafe(no_mangle)]
+pub fn main() {
+    // A sysmodule boots before the SD card may be ready; retry gently.
+    while fs::initialize_fspsrv_session().is_err() {
+        let _ = svc::sleep_thread(POLL_NS);
+    }
+    while fs::mount_sd_card("sdmc").is_err() {
+        let _ = svc::sleep_thread(POLL_NS);
+    }
+
+    let psm = loop {
+        match service::new_service_object::<PsmCharge>() {
+            Ok(p) => break p,
+            Err(_) => {
+                let _ = svc::sleep_thread(POLL_NS);
+            }
+        }
+    };
+
+    let mut buf = [0u8; config::MAX_FILE];
+    let mut cfg = config::load(&mut buf).unwrap_or(Config::DEFAULT);
+    let mut lim = Limiter::new(config::load_state(&mut buf).unwrap_or_default());
+    let mut save_pending = false;
+    let mut save_retry = SaveRetry::default();
+    let mut last_read_tick = nx::arm::get_system_tick();
+    let mut skipped_last_poll = false;
+
+    log_event!(cfg, "boot: enabled={} limit={} every={} points={} pending={} manual={} plug-ins={}",
+        cfg.enabled, cfg.limit, cfg.calibrate_every, lim.calib.charged_points, lim.calib.pending,
+        lim.calib.manual, lim.calib.sessions);
+
+    loop {
+        // Keep the last good config if the file is briefly missing (the
+        // overlay swaps it via rename) or malformed.
+        if let Some(c) = config::load(&mut buf) {
+            if c != cfg {
+                log_event!(c, "config: enabled={} limit={} every={}", c.enabled, c.limit, c.calibrate_every);
+            }
+            cfg = c;
+        }
+
+        let mut dirty = false;
+        if config::take_file(config::CALIBRATE_NOW_PATH) && lim.calib.request() {
+            log_event!(cfg, "calibration requested from overlay");
+            dirty = true;
+        }
+        if config::take_file(config::CALIBRATE_CANCEL_PATH) && lim.calib.cancel() {
+            log_event!(cfg, "calibration cancelled from overlay");
+            dirty = true;
+        }
+
+        // Read the tick on both sides of the psm calls. If they took more
+        // than a second, the console most likely went to sleep in between,
+        // and we can't tell which side of the sleep each value belongs to:
+        // skip this poll, and the next one sees the whole gap. Never twice
+        // in a row, so a psm that is merely slow can't stall the limiter.
+        let before = nx::arm::get_system_tick();
+        let pct = psm.get_battery_charge_percentage();
+        let enabled = psm.is_battery_charging_enabled();
+        let charger = psm.get_charger_type();
+        let now = nx::arm::get_system_tick();
+        let span = now.wrapping_sub(before);
+        let skip = span > READ_SPAN_TICKS && !skipped_last_poll;
+        skipped_last_poll = skip;
+        if skip {
+            log_event!(cfg, "psm reads took ~{} s (asleep?): poll skipped", span / 19_200_000);
+        } else if let (Ok(pct), Ok(enabled)) = (pct, enabled) {
+            // Time we couldn't watch since the last *successful* reading, so
+            // a failed read right after waking doesn't hide the sleep. This
+            // assumes the system tick keeps counting while asleep (the secure
+            // monitor turns on the PMC's TSC multiplier before deep sleep);
+            // the log build's "woke:" lines show whether it really does.
+            let unseen_polls = logic::unseen_polls(now.wrapping_sub(last_read_tick), POLL_TICKS);
+            last_read_tick = now;
+            let r = Reading {
+                pct,
+                enabled: enabled != 0,
+                plugged: charger.ok().map(|t| t != psm::CHARGER_UNCONNECTED),
+                unseen_polls,
+            };
+            if unseen_polls > 0 {
+                log_event!(cfg, "woke: {}% charging={} plugged={:?} after ~{} min unseen",
+                    pct, r.enabled, r.plugged, unseen_polls / 12);
+            }
+            let st = lim.step(cfg, r);
+            dirty |= st.dirty;
+            if st.system_reenabled {
+                log_event!(cfg, "system turned charging back on at {}%", pct);
+            }
+            match st.calib_event {
+                CalibEvent::None => {}
+                CalibEvent::Started => log_event!(cfg, "calibration started at {}%", pct),
+                CalibEvent::Finished => log_event!(cfg, "calibration finished"),
+                CalibEvent::Cancelled => log_event!(cfg, "calibration cancelled (set to Off)"),
+                CalibEvent::TimedOut => log_event!(cfg, "calibration given up after {} plug-ins", logic::MAX_PENDING_SESSIONS),
+            }
+
+            // Re-asserted every poll: psm can turn charging back on by itself
+            // (wake from sleep, charger re-plug), so we never trust a cache.
+            if let Some(want) = st.set_charging {
+                let res = if want {
+                    psm.enable_battery_charging()
+                } else {
+                    psm.disable_battery_charging()
+                };
+                log_event!(cfg, "charging {} at {}% (plugged={:?}) ok={}",
+                    if want { "on" } else { "off" }, pct, r.plugged, res.is_ok());
+                if res.is_ok() {
+                    lim.applied(want);
+                }
+            }
+        }
+
+        // A failed save is retried later, backing off up to 5 minutes.
+        save_pending |= dirty;
+        if save_pending && save_retry.ready() {
+            let ok = config::save_state(&lim.calib);
+            save_retry.done(ok);
+            save_pending = !ok;
+            if !ok {
+                log_event!(cfg, "state.ini save failed, will retry");
+            }
+        }
+
+        let _ = svc::sleep_thread(POLL_NS);
+    }
+}
+
+#[panic_handler]
+fn panic_handler(_info: &panic::PanicInfo) -> ! {
+    // Never leave the console unable to charge: best-effort re-enable first.
+    if let Ok(p) = service::new_service_object::<PsmCharge>() {
+        let _ = p.enable_battery_charging();
+    }
+    #[cfg(feature = "log")]
+    {
+        util::simple_panic_handler::<nx::diag::log::lm::LmLogger>(_info, abort::AbortLevel::SvcBreak())
+    }
+    #[cfg(not(feature = "log"))]
+    {
+        // No message formatting at all: keeps core::fmt out of the binary.
+        abort::abort(abort::AbortLevel::SvcBreak(), <nx::rc::ResultPanicked as nx::result::ResultBase>::make())
+    }
+}

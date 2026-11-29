@@ -1,0 +1,36 @@
+# Rust build output
+target/
+target-log/
+**/*.rs.bk
+
+# Overlay build output (devkitPro)
+overlay/build/
+overlay/out/
+overlay/*.elf
+overlay/*.nacp
+overlay/*.nro
+overlay/*.ovl
+overlay/*.map
+overlay/*.lst
+
+# Assembled SD card folders and release zips (build.sh); attach zips to GitHub releases instead
+dist/
+*.zip
+
+# Switch binaries never belong in git
+*.nsp
+*.nso
+*.npdm
+
+# Editors and OS clutter
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local environment files
+.env
+.env.*

@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2026 Asil
+//! Pure, allocation-free, platform-independent logic. No `nx` imports so it
+//! can be unit-tested on the host (see ../host-tests).
+//!
+//! Config file format (written by the overlay):
+//! ```ini
+//! [charge_limit]
+//! enabled=1
+//! limit=80
+//! ```
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Config {
+    pub enabled: bool,
+    /// 20..=100
+    pub limit: u8,
+    /// Full charge cycles between calibration charges to 100%. 0 = never.
+    pub calibrate_every: u8,
+    /// Write an event log to the SD card. Only honoured by `--features log` builds.
+    pub log: bool,
+}
+
+impl Config {
+    pub const DEFAULT: Config = Config { enabled: true, limit: 80, calibrate_every: 10, log: false };
+}
+
+/// Re-enable charging once we have dropped this many points below the limit.
+/// Avoids toggling the charger on and off around the limit.
+pub const HYSTERESIS: u32 = 2;
+
+/// Pure decision logic: should charging be allowed right now?
+/// `currently_enabled` provides the hysteresis memory.
+pub fn want_charging(cfg: Config, pct: u32, currently_enabled: bool, calibrating: bool) -> bool {
+    if !cfg.enabled || cfg.limit >= 100 || calibrating {
+        return true;
+    }
+    let limit = cfg.limit as u32;
+    if pct >= limit {
+        false
+    } else if pct.saturating_add(HYSTERESIS) <= limit {
+        true
+    } else {
+        // Inside the hysteresis band: keep whatever state we are in.
+        currently_enabled
+    }
+}
+
+/// The choices the overlay offers. A hand-edited value snaps to the nearest
+/// one (ties go to the lower), exactly like the overlay, so both agree.
+pub const CALIBRATE_CHOICES: [u8; 5] = [0, 5, 10, 20, 40];
+
+pub fn snap_calibrate_every(v: u32) -> u8 {
+    let mut best = CALIBRATE_CHOICES[0];
+    for &c in &CALIBRATE_CHOICES[1..] {
+        if v.abs_diff(c as u32) < v.abs_diff(best as u32) {
+            best = c;
+        }
+    }
+    best
+}
+
+/// Size of the buffer config.ini and state.ini are read into.
+pub const MAX_FILE: usize = 160;
+
+/// The text of a file read into a `MAX_FILE` buffer. `None` if the read
+/// filled the buffer (the file may be cut off, e.g. "calibrate_every=4|0":
+/// don't guess) or isn't valid UTF-8. The overlay applies the same rules.
+pub fn file_text(bytes: &[u8]) -> Option<&str> {
+    if bytes.len() >= MAX_FILE {
+        return None;
+    }
+    core::str::from_utf8(bytes).ok()
+}
+
+/// Whitespace the config parsers ignore around lines, keys and values. Only
+/// these four, so the overlay's C++ parser can match it exactly (`str::trim`
+/// would also strip Unicode spaces the overlay doesn't know about).
+pub fn trim_ws(s: &str) -> &str {
+    s.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+}
+
+/// Returns `None` unless both keys are present and valid, so a half-written
+/// or hand-edited broken file never changes behaviour.
+pub fn parse(text: &str) -> Option<Config> {
+    // Some Windows editors start the file with a UTF-8 byte order mark.
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let mut enabled = None;
+    let mut limit = None;
+    let mut calibrate_every = Config::DEFAULT.calibrate_every;
+    let mut log = false;
+    let mut in_section = false;
+    for line in text.lines() {
+        let line = trim_ws(line);
+        if line.starts_with('[') {
+            in_section = line == "[charge_limit]";
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let v = trim_ws(v);
+            match trim_ws(k) {
+                "enabled" => {
+                    enabled = match v {
+                        "0" => Some(false),
+                        "1" => Some(true),
+                        _ => return None,
+                    }
+                }
+                "limit" => {
+                    let l: u8 = v.parse().ok()?;
+                    if !(20..=100).contains(&l) {
+                        return None;
+                    }
+                    limit = Some(l);
+                }
+                // Optional (added with calibration); a bad value is ignored
+                // rather than rejecting the whole file.
+                "log" => log = v == "1",
+                "calibrate_every" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        calibrate_every = snap_calibrate_every(n);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(Config { enabled: enabled?, limit: limit?, calibrate_every, log })
+}
+
+// ---------------------------------------------------------------------------
+// Calibration (MacBook-style "occasionally charge to full")
+//
+// The fuel gauge (MAX17050) re-learns the battery's full capacity when it sees
+// a complete charge end. A battery that is always stopped at e.g. 80% never
+// gets one, so the % reading can drift. We count charged percentage points
+// and, every `calibrate_every` cycles, let it charge to 100% and stay plugged
+// at 100% for CALIB_HOLD_POLLS so the charger terminates and the gauge learns.
+// We only ever *read* the gauge; we never write to it.
+// ---------------------------------------------------------------------------
+
+/// 20 minutes at a 5 s poll.
+pub const CALIB_HOLD_POLLS: u16 = 240;
+/// The hold restarts after this many polls in a row that aren't at 100% on
+/// the charger with charging allowed, so a single 99% reading or a glitchy
+/// poll doesn't reset it.
+pub const HOLD_GRACE_POLLS: u8 = 3;
+/// A pending calibration that hasn't finished after this many plug-ins is
+/// dropped, so the limit can never stay off indefinitely. The count is
+/// saved, so it carries over reboots (booting while plugged in counts).
+pub const MAX_PENDING_SESSIONS: u8 = 5;
+/// Largest rise in % that counts as charge per 5 s poll, including time we
+/// couldn't watch (see `Reading::unseen_polls`). Bigger jumps are gauge glitches.
+pub const MAX_POINTS_PER_POLL: u32 = 2;
+/// Save the cycle counter to SD only every this many points (limits writes).
+pub const SAVE_EVERY_POINTS: u32 = 10;
+/// A gap between two readings longer than this many polls (30 s) means we
+/// couldn't watch for a while, usually because the console was asleep.
+pub const GAP_POLLS: u64 = 6;
+/// A cautious (slow) estimate of how long one point takes to charge near the
+/// top: 3 minutes. A nap that began below 100% counts toward the hold only
+/// after this much time per missing point (see `nap_credit`).
+pub const POLLS_PER_POINT_TO_FULL: u32 = 36;
+
+/// Converts the system ticks between two successful readings into polls we
+/// couldn't watch: 0 for a normal 5 s gap, otherwise the whole gap in polls.
+pub fn unseen_polls(gap_ticks: u64, ticks_per_poll: u64) -> u32 {
+    if ticks_per_poll == 0 || gap_ticks <= GAP_POLLS * ticks_per_poll {
+        0
+    } else {
+        (gap_ticks / ticks_per_poll).min(u32::MAX as u64) as u32
+    }
+}
+
+/// Hold credit for a gap spent on the charger with charging allowed: only
+/// the part after the battery could have reached 100% from `pct_before`
+/// (unknown counts as empty), and at least the 1 poll that ends the gap.
+pub fn nap_credit(unseen_polls: u32, pct_before: Option<u32>) -> u16 {
+    let missing = pct_before.map_or(100, |p| 100u32.saturating_sub(p));
+    unseen_polls
+        .saturating_sub(missing.saturating_mul(POLLS_PER_POINT_TO_FULL))
+        .clamp(1, u16::MAX as u32) as u16
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Calib {
+    /// Percentage points charged since the last full charge (100 = 1 cycle).
+    pub charged_points: u32,
+    /// A charge to 100% is wanted (scheduled or requested from the overlay).
+    pub pending: bool,
+    /// Requested by hand: survives calibrate_every=0. Persisted.
+    pub manual: bool,
+    /// Polls spent plugged in at 100%. Not persisted.
+    pub hold: u16,
+    /// Consecutive polls not at 100% while plugged. Not persisted.
+    pub misses: u8,
+    /// Plug-ins seen while pending. Persisted.
+    pub sessions: u8,
+    /// Was the charger connected at the previous poll? Not persisted.
+    pub was_plugged: bool,
+    /// Was charging allowed after the previous poll, including a change the
+    /// limiter made then (see `Limiter::applied`)? Not persisted.
+    pub was_charging: bool,
+    /// Points counted that aren't saved yet. They are saved when charging
+    /// stops, so a power-off only loses what was charged since. Not persisted.
+    pub unsaved: bool,
+}
+
+/// One poll's worth of readings from psm.
+#[derive(Clone, Copy, Debug)]
+pub struct Reading {
+    pub pct: u32,
+    /// psm's charging-enabled flag.
+    pub enabled: bool,
+    /// `None` if the charger type couldn't be read.
+    pub plugged: Option<bool>,
+    /// Time since the previous reading that we couldn't watch, in polls
+    /// (from `unseen_polls`): asleep, or psm reads failing. 0 normally.
+    pub unseen_polls: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CalibEvent {
+    None,
+    Started,
+    Finished,
+    Cancelled,
+    TimedOut,
+}
+
+impl Calib {
+    /// Ask for a calibration charge now. Returns true if state changed.
+    pub fn request(&mut self) -> bool {
+        let changed = !self.pending || !self.manual || self.sessions != 0;
+        self.pending = true;
+        self.manual = true;
+        self.sessions = 0;
+        changed
+    }
+
+    /// Cancel a pending calibration. The counter restarts so it isn't
+    /// immediately scheduled again. Returns true if state changed.
+    pub fn cancel(&mut self) -> bool {
+        let changed = self.pending || self.manual || self.sessions != 0 || self.charged_points != 0;
+        self.pending = false;
+        self.manual = false;
+        self.sessions = 0;
+        self.charged_points = 0;
+        self.hold = 0;
+        self.unsaved = false;
+        changed
+    }
+
+    fn finish(&mut self) {
+        self.pending = false;
+        self.manual = false;
+        self.charged_points = 0;
+        self.sessions = 0;
+    }
+
+    /// Advance one poll. Returns (persisted state changed, event).
+    pub fn tick(&mut self, cfg: Config, last_pct: Option<u32>, r: Reading) -> (bool, CalibEvent) {
+        let (mut dirty, ev) = self.advance(cfg, last_pct, r);
+        // Charging has stopped (unplugged, or turned off at the limit):
+        // save the points counted since the last save.
+        if self.unsaved && !(self.was_plugged && r.enabled) {
+            dirty = true;
+        }
+        if dirty {
+            self.unsaved = false;
+        }
+        (dirty, ev)
+    }
+
+    fn advance(&mut self, cfg: Config, last_pct: Option<u32>, r: Reading) -> (bool, CalibEvent) {
+        let mut dirty = false;
+        let mut ev = CalibEvent::None;
+        // Charger and charging state at the previous reading, i.e. before any gap.
+        let was_plugged = self.was_plugged;
+        let was_charging = self.was_charging;
+        let plugged = r.plugged.unwrap_or(was_plugged);
+
+        // Count only real charging: plugged in, charging allowed, and a
+        // plausible rise for the time that passed (big after sleep).
+        if let Some(last) = last_pct {
+            if r.pct > last && plugged && r.enabled {
+                let rise = r.pct - last;
+                if rise <= MAX_POINTS_PER_POLL.saturating_mul(r.unseen_polls.max(1)) {
+                    let before = self.charged_points / SAVE_EVERY_POINTS;
+                    self.charged_points = self.charged_points.saturating_add(rise);
+                    if self.charged_points / SAVE_EVERY_POINTS != before {
+                        dirty = true;
+                    } else {
+                        self.unsaved = true;
+                    }
+                }
+            }
+        }
+
+        // Off means off: drop a scheduled (not hand-requested) calibration
+        // and restart the count, exactly like the overlay's cancel, so
+        // turning calibration back on doesn't start it again straight away.
+        if self.pending && !self.manual && cfg.calibrate_every == 0 {
+            self.cancel();
+            dirty = true;
+            ev = CalibEvent::Cancelled;
+        }
+
+        let due = cfg.calibrate_every as u32 * 100;
+        if !self.pending && due != 0 && self.charged_points >= due {
+            self.pending = true;
+            self.sessions = 0;
+            dirty = true;
+            ev = CalibEvent::Started;
+        }
+
+        if self.pending && plugged && !self.was_plugged {
+            self.sessions = self.sessions.saturating_add(1);
+            dirty = true;
+            if self.sessions > MAX_PENDING_SESSIONS {
+                self.finish();
+                self.hold = 0;
+                self.was_plugged = plugged;
+                self.was_charging = r.enabled;
+                return (true, CalibEvent::TimedOut);
+            }
+        }
+        self.was_plugged = plugged;
+        self.was_charging = r.enabled;
+
+        // A gap (sleep) counts toward the hold only if the charger was
+        // connected and charging allowed both before and after it. Otherwise,
+        // or if the charger state is unknown, part of it may have been spent
+        // on battery or with charging off, so the hold starts over.
+        let charging_throughout = was_plugged && r.plugged == Some(true) && was_charging && r.enabled;
+        if r.unseen_polls > 0 && !charging_throughout {
+            self.hold = 0;
+        }
+
+        if r.plugged.is_none() {
+            // Unknown charger state: otherwise leave the hold as it is.
+            return (dirty, ev);
+        }
+
+        // Any full charge counts, scheduled or not (e.g. limiter off or
+        // 100%), but only while charging is allowed: the hold is there to let
+        // the charger finish.
+        if r.pct >= 100 && plugged && r.enabled {
+            self.misses = 0;
+            // A nap counts only from when the battery could have been full,
+            // so a 1-minute nap at 100% counts as 1 minute, not 20.
+            let elapsed = if charging_throughout { nap_credit(r.unseen_polls, last_pct) } else { 1 };
+            self.hold = self.hold.saturating_add(elapsed);
+            if self.hold >= CALIB_HOLD_POLLS && (self.pending || self.charged_points != 0) {
+                if self.pending {
+                    ev = CalibEvent::Finished;
+                }
+                self.finish();
+                dirty = true;
+            }
+        } else {
+            self.misses = self.misses.saturating_add(1);
+            if self.misses >= HOLD_GRACE_POLLS {
+                self.hold = 0;
+            }
+        }
+        (dirty, ev)
+    }
+}
+
+/// The whole per-poll decision, free of I/O so it can be tested on a PC.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Limiter {
+    pub calib: Calib,
+    pub last_pct: Option<u32>,
+    /// Did *we* turn charging off? If so, turning the limiter off hands
+    /// charging back exactly once.
+    pub we_disabled: bool,
+    pub started: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Step {
+    /// `Some(x)`: call Enable (true) or Disable (false) BatteryCharging.
+    pub set_charging: Option<bool>,
+    /// Calibration state changed and should be saved.
+    pub dirty: bool,
+    pub calib_event: CalibEvent,
+    /// psm turned charging back on by itself while we had it off.
+    pub system_reenabled: bool,
+}
+
+impl Limiter {
+    pub fn new(calib: Calib) -> Self {
+        Limiter { calib, ..Default::default() }
+    }
+
+    pub fn step(&mut self, cfg: Config, r: Reading) -> Step {
+        if !self.started {
+            // Charging found off at startup was most likely left off by a
+            // previous instance of us: treat it as ours so that turning the
+            // limiter off can always hand charging back.
+            self.started = true;
+            self.we_disabled = !r.enabled;
+        }
+        let system_reenabled = self.we_disabled && r.enabled;
+        if system_reenabled {
+            self.we_disabled = false;
+        }
+
+        let (dirty, calib_event) = self.calib.tick(cfg, self.last_pct, r);
+        self.last_pct = Some(r.pct);
+
+        let want = if cfg.enabled || self.we_disabled {
+            want_charging(cfg, r.pct, r.enabled, self.calib.pending)
+        } else {
+            // Limiter off and charging isn't ours: stay hands-off.
+            r.enabled
+        };
+        let set_charging = if want != r.enabled { Some(want) } else { None };
+        Step { set_charging, dirty, calib_event, system_reenabled }
+    }
+
+    /// Report the result of a `set_charging` call.
+    pub fn applied(&mut self, enabled: bool) {
+        self.we_disabled = !enabled;
+        self.calib.was_charging = enabled;
+    }
+}
+
+/// Back-off for retrying a failed `state.ini` save, so a save that keeps
+/// failing (read-only file, full card) isn't retried every 5 s forever.
+/// Waits 1, 2, 4, 8, 16, 32, then 60 polls (5 min) between attempts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SaveRetry {
+    wait: u32,
+    backoff: u32,
+}
+
+impl SaveRetry {
+    pub const MAX_WAIT_POLLS: u32 = 60;
+
+    /// Call once per poll while a save is pending: true means try now.
+    pub fn ready(&mut self) -> bool {
+        if self.wait > 0 {
+            self.wait -= 1;
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Report the result of a save attempt.
+    pub fn done(&mut self, ok: bool) {
+        if ok {
+            *self = SaveRetry::default();
+        } else {
+            self.wait = self.backoff.max(1);
+            self.backoff = (self.wait * 2).min(Self::MAX_WAIT_POLLS);
+        }
+    }
+}
+
+/// Fixed-size state file. Fixed width keeps the length constant.
+pub const STATE_LEN: usize = 84;
+
+/// Writes `n` right-aligned into a field of '0's (low digits kept if too long).
+fn put_digits(field: &mut [u8], mut n: u32) {
+    for d in field.iter_mut().rev() {
+        *d = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+}
+
+pub fn format_state(c: &Calib) -> [u8; STATE_LEN] {
+    let mut out = *b"[state]\ncharged_points=0000000000\ncalib_pending=0\ncalib_manual=0\ncalib_sessions=000\n";
+    put_digits(&mut out[23..33], c.charged_points);
+    out[48] = if c.pending { b'1' } else { b'0' };
+    out[63] = if c.pending && c.manual { b'1' } else { b'0' };
+    put_digits(&mut out[80..83], if c.pending { c.sessions as u32 } else { 0 });
+    out
+}
+
+pub fn parse_state(text: &str) -> Option<Calib> {
+    let mut points = None;
+    let mut pending = None;
+    // Optional (added later), so an older state.ini still loads.
+    let mut manual = false;
+    let mut sessions = 0u8;
+    let mut in_section = false;
+    for line in text.lines() {
+        let line = trim_ws(line);
+        if line.starts_with('[') {
+            in_section = line == "[state]";
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let v = trim_ws(v);
+            match trim_ws(k) {
+                "charged_points" => points = v.parse::<u32>().ok(),
+                "calib_pending" => {
+                    pending = match v {
+                        "0" => Some(false),
+                        "1" => Some(true),
+                        _ => None,
+                    }
+                }
+                "calib_manual" => manual = v == "1",
+                "calib_sessions" => sessions = v.parse::<u8>().unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+    let pending = pending?;
+    Some(Calib {
+        charged_points: points?,
+        pending,
+        manual: pending && manual,
+        sessions: if pending { sessions } else { 0 },
+        ..Default::default()
+    })
+}

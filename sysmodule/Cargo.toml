@@ -1,0 +1,76 @@
+[package]
+name = "charge-limiter"
+version = "1.0.0"
+authors = ["Asil"]
+license = "GPL-2.0-or-later"
+edition = "2024"
+description = "Background sysmodule that caps Nintendo Switch battery charge at a user-set percentage"
+
+[dependencies]
+nx = { git = "https://github.com/aarch64-switch-rs/nx", rev = "5e0a67c630352c93414b421a77ed2de587f61393", default-features = false, features = ["fs"] }
+nx-derive = { git = "https://github.com/aarch64-switch-rs/nx", rev = "5e0a67c630352c93414b421a77ed2de587f61393" }
+
+[features]
+default = []
+# Debug build: readable panic messages (via the system log service) and an
+# optional event log on the SD card, switched on from the overlay.
+# Costs extra code/RAM, so release SD zips ship without it.
+log = []
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+codegen-units = 1
+debug = false
+strip = true
+
+[package.metadata.nx.nsp.npdm]
+name = "charge-limiter"
+signature_key_generation = 0
+main_thread_stack_size = "0x4000"
+main_thread_priority = 49
+main_thread_core_number = 3
+system_resource_size = 0
+version = 0
+address_space_type = 1
+is_64_bit = true
+optimize_memory_allocation = false
+disable_device_address_space_merge = false
+is_production = true
+unqualified_approval = false
+memory_region = 2
+program_id = "0x420000000000BA77"
+
+[package.metadata.nx.nsp.npdm.fs_access_control]
+flags = "0xFFFFFFFFFFFFFFFF"
+
+[package.metadata.nx.nsp.npdm.service_access_control]
+accessed_services = ["psm", "fsp-srv", "set:sys", "lm"]
+hosted_services = []
+
+[package.metadata.nx.nsp.npdm.kernel_capabilities]
+highest_priority = 63
+lowest_priority = 24
+max_core_number = 3
+min_core_number = 3
+enable_system_calls = [
+    "SetHeapSize", "SetMemoryPermission", "SetMemoryAttribute", "MapMemory", "UnmapMemory",
+    "QueryMemory", "ExitProcess", "CreateThread", "StartThread", "ExitThread", "SleepThread",
+    "GetThreadPriority", "SetThreadPriority", "GetThreadCoreMask", "SetThreadCoreMask",
+    "GetCurrentProcessorNumber", "SignalEvent", "ClearEvent", "MapSharedMemory",
+    "UnmapSharedMemory", "CreateTransferMemory", "CloseHandle", "ResetSignal",
+    "WaitSynchronization", "CancelSynchronization", "ArbitrateLock", "ArbitrateUnlock",
+    "WaitProcessWideKeyAtomic", "SignalProcessWideKey", "GetSystemTick", "ConnectToNamedPort",
+    "SendSyncRequestLight", "SendSyncRequest", "SendSyncRequestWithUserBuffer",
+    "SendAsyncRequestWithUserBuffer", "GetProcessId", "GetThreadId", "Break",
+    "OutputDebugString", "ReturnFromException", "GetInfo", "FlushEntireDataCache",
+    "FlushDataCache", "GetResourceLimitLimitValue", "GetResourceLimitCurrentValue",
+    "WaitForAddress", "SignalToAddress", "SynchronizePreemptionState", "CreateSession",
+    "ReplyAndReceive", "CreateEvent"
+]
+handle_table_size = 32
+kernel_version = "3.0"

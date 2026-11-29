@@ -1,0 +1,4 @@
+# LF line endings everywhere, also in a Windows checkout: build.sh and the
+# Makefiles break with CRLF. The vendored library is kept byte for byte.
+* text=auto eol=lf
+overlay/lib/** -text
