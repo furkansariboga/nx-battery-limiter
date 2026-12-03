@@ -4,7 +4,9 @@ A battery charge limiter for the Nintendo Switch running Atmosphère custom firm
 
 > **Unofficial homebrew.** This project is not affiliated with, endorsed, sponsored or approved by Nintendo. "Nintendo Switch" is a trademark of Nintendo, used here only to say which hardware this software runs on. The project contains no Nintendo code, keys, firmware or other copyrighted material, and it does nothing to bypass copy protection. It only runs on a console that already has Atmosphère installed.
 
-> **Use at your own risk.** It has not been tested on real hardware yet. Read [Caveats](#caveats-not-yet-tested-on-hardware) first.
+**Tested and working on Nintendo Switch Lite and Nintendo Switch OLED.** It should also work on the original model, but that hasn't been tested yet.
+
+> **Use at your own risk.** Read [Caveats](#caveats) first.
 
 * **sysmodule/** is the Rust background service that does the work (`#![no_std]`, [`nx`](https://github.com/aarch64-switch-rs/nx) crate). Its only `unsafe` is the one-line static-heap hand-off the runtime requires.
 * **overlay/** is the Ultrahand overlay (C++, [libultrahand](https://github.com/ppkantorski/libultrahand)). It only draws the UI and writes the config file.
@@ -110,10 +112,12 @@ The overlay is 460 KiB on disk and only uses memory while the Ultrahand menu is 
 
 The switch only controls whether the log file is written. It can't make the sysmodule smaller, because code that's already loaded stays in memory. That's why the memory savings come from the normal build, which doesn't contain the logging code at all. In the normal build the switch does nothing. This log is a good way to check what happens to charging around sleep.
 
-## Caveats (not yet tested on hardware)
+## Caveats
 
-* **Sleep mode:** the sysmodule can't run while the console is asleep, so it can't stop charging then. If the console goes to sleep plugged in and charging (below the limit), it charges past the limit, up to 100%. If charging was already stopped at the limit, it should stay stopped unless the system turns charging back on when it goes to sleep. The limit is enforced again within 5 s of waking. This needs a hardware test.
-* **Powered off:** nothing runs while the console is off either, so the limit isn't enforced then. Whether a console that is off and plugged in charges to 100% needs a hardware test. The limit applies again within seconds of booting.
+The basic limiting works on a Switch Lite and an OLED. The edge cases below haven't been checked one by one yet; reports are welcome.
+
+* **Sleep mode:** the sysmodule can't run while the console is asleep, so it can't stop charging then. If the console goes to sleep plugged in and charging (below the limit), it charges past the limit, up to 100%. If charging was already stopped at the limit, it should stay stopped unless the system turns charging back on when it goes to sleep. The limit is enforced again within 5 s of waking. Not yet verified.
+* **Powered off:** nothing runs while the console is off either, so the limit isn't enforced then. Whether a console that is off and plugged in charges to 100% is not yet verified. The limit applies again within seconds of booting.
 * **If the sysmodule stops without a panic** (force-closed or a hard crash), charging stays off until you open the overlay, which turns it back on, or reboot. Re-plugging the charger may also bring it back, but that isn't verified. Turn the limiter off before you remove the sysmodule.
 * **Sleep detection** relies on the system tick counting while the console sleeps. It should, but if the log build never shows `woke:` lines after sleep, it doesn't, and time asleep won't count toward the 20 minutes or the cycle counter.
 * **Why the UI isn't Rust:** Ultrahand overlays are built with libultrahand/libtesla, which are C++ and have no Rust bindings. So the overlay is a thin C++ layer that only reads and writes the config file. All of the limiting logic is in Rust.
