@@ -288,8 +288,8 @@ public:
         });
         list->addItem(sleepToggle);
         list->addItem(new tsl::elm::CustomDrawer([](tsl::gfx::Renderer *r, s32 x, s32 y, s32 w, s32 h) {
-            r->drawString("Briefly wakes the console (screen off) while", false, x + 20, y + 22, 15, tsl::offTextColor);
-            r->drawString("it charges in sleep, to stop at the limit.", false, x + 20, y + 42, 15, tsl::offTextColor);
+            r->drawString("Briefly wakes the console while it sleeps", false, x + 20, y + 22, 15, tsl::offTextColor);
+            r->drawString("on the charger, to stop at the limit.", false, x + 20, y + 42, 15, tsl::offTextColor);
         }), 52);
 
         list->addItem(new tsl::elm::CategoryHeader("Battery calibration"));
