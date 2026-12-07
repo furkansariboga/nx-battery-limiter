@@ -33,6 +33,7 @@ bool g_enabled = true;
 int  g_limit = 80;
 int  g_calibEvery = kDefaultCalibEvery;
 bool g_log = false;           // only honoured by the sysmodule's log build
+bool g_limitInSleep = true;   // wake the console from sleep to stop charging at the limit
 bool g_cfgDirty = false;      // limit or calibrate_every changed, save pending (debounced)
 u64  g_cfgChangedAt = 0;
 bool g_psmOk = false;
@@ -80,6 +81,7 @@ void loadConfig() {
     g_limit = 80;
     g_calibEvery = kDefaultCalibEvery;
     g_log = false;
+    g_limitInSleep = true;
     FILE *f = openWithTmpFallback(kCfgPath, kCfgTmp);
     if (!f) return;
     char buf[cfgparse::kMaxFile];
@@ -91,6 +93,7 @@ void loadConfig() {
         g_limit = c.limit;
         g_calibEvery = c.calibEvery;
         g_log = c.log;
+        g_limitInSleep = c.limitInSleep;
     }
 }
 
@@ -102,7 +105,8 @@ bool saveConfig() {
     mkdir("sdmc:/config", 0777);
     mkdir(kCfgDir, 0777);
     char buf[112];
-    const int n = cfgparse::format(buf, sizeof(buf), cfgparse::Config{g_enabled, g_limit, g_calibEvery, g_log});
+    const int n = cfgparse::format(buf, sizeof(buf), cfgparse::Config{g_enabled, g_limit, g_calibEvery, g_log, g_limitInSleep});
+    if (n <= 0 || n >= (int)sizeof(buf)) return false;
     FILE *f = fopen(kCfgTmp, "wb");
     if (!f) return false;
     bool ok = fwrite(buf, 1, n, f) == (size_t)n;
@@ -276,6 +280,17 @@ public:
             }
         });
         list->addItem(slider);
+
+        auto *sleepToggle = new tsl::elm::ToggleListItem("Limit during sleep", g_limitInSleep);
+        sleepToggle->setStateChangedListener([](bool s) {
+            g_limitInSleep = s;
+            saveConfig();
+        });
+        list->addItem(sleepToggle);
+        list->addItem(new tsl::elm::CustomDrawer([](tsl::gfx::Renderer *r, s32 x, s32 y, s32 w, s32 h) {
+            r->drawString("Briefly wakes the console (screen off) while", false, x + 20, y + 22, 15, tsl::offTextColor);
+            r->drawString("it charges in sleep, to stop at the limit.", false, x + 20, y + 42, 15, tsl::offTextColor);
+        }), 52);
 
         list->addItem(new tsl::elm::CategoryHeader("Battery calibration"));
         auto *calSlider = new tsl::elm::NamedStepTrackBar("",

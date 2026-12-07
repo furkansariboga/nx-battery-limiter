@@ -9,6 +9,7 @@
 //! enabled=1
 //! limit=80
 //! ```
+//! plus the optional keys `calibrate_every`, `log` and `limit_in_sleep`.
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Config {
@@ -19,10 +20,14 @@ pub struct Config {
     pub calibrate_every: u8,
     /// Write an event log to the SD card. Only honoured by `--features log` builds.
     pub log: bool,
+    /// Wake the console from sleep now and then while it charges below the
+    /// limit, so charging can be stopped at the limit (see `wake_delay_secs`).
+    pub limit_in_sleep: bool,
 }
 
 impl Config {
-    pub const DEFAULT: Config = Config { enabled: true, limit: 80, calibrate_every: 10, log: false };
+    pub const DEFAULT: Config =
+        Config { enabled: true, limit: 80, calibrate_every: 10, log: false, limit_in_sleep: true };
 }
 
 /// Re-enable charging once we have dropped this many points below the limit.
@@ -89,6 +94,7 @@ pub fn parse(text: &str) -> Option<Config> {
     let mut limit = None;
     let mut calibrate_every = Config::DEFAULT.calibrate_every;
     let mut log = false;
+    let mut limit_in_sleep = Config::DEFAULT.limit_in_sleep;
     let mut in_section = false;
     for line in text.lines() {
         let line = trim_ws(line);
@@ -119,6 +125,12 @@ pub fn parse(text: &str) -> Option<Config> {
                 // Optional (added with calibration); a bad value is ignored
                 // rather than rejecting the whole file.
                 "log" => log = v == "1",
+                // Optional (added with sleep support); a bad value is ignored.
+                "limit_in_sleep" => match v {
+                    "0" => limit_in_sleep = false,
+                    "1" => limit_in_sleep = true,
+                    _ => {}
+                },
                 "calibrate_every" => {
                     if let Ok(n) = v.parse::<u32>() {
                         calibrate_every = snap_calibrate_every(n);
@@ -128,7 +140,118 @@ pub fn parse(text: &str) -> Option<Config> {
             }
         }
     }
-    Some(Config { enabled: enabled?, limit: limit?, calibrate_every, log })
+    Some(Config { enabled: enabled?, limit: limit?, calibrate_every, log, limit_in_sleep })
+}
+
+// ---------------------------------------------------------------------------
+// Limit during sleep
+//
+// The sysmodule can't run while the console sleeps, but the time service can
+// wake it with a wake-up alarm. While it charges below the limit we keep an
+// alarm set, timed so the console wakes before it could reach the limit; on
+// waking we stop charging if needed and set the next alarm. Every poll moves
+// the alarm forward, so it never goes off while the console is awake.
+// ---------------------------------------------------------------------------
+
+/// The fastest the battery could plausibly charge, in seconds per point. Real
+/// charging near the usual limits is around 1 to 2 minutes per point, so this
+/// errs towards waking too early, never too late.
+pub const FAST_SECS_PER_POINT: u32 = 30;
+/// Shortest wake-up delay: one or two points from the limit, and the safety
+/// alarm set at the start of every poll (see `WAKE_FENCE_SECS`).
+pub const MIN_WAKE_SECS: u32 = 30;
+/// Longest wake-up delay, however far from the limit.
+pub const MAX_WAKE_SECS: u32 = 30 * 60;
+/// Set before each poll's battery reads while an alarm is wanted, so if the
+/// console falls back asleep before the poll finishes, it wakes again soon.
+pub const WAKE_FENCE_SECS: u32 = MIN_WAKE_SECS;
+/// Polls in a row without a usable reading (psm failing, or each one cut
+/// short by sleep) after which the safety alarm is dropped, so a console
+/// whose charger state we can no longer see isn't woken every 30 s forever.
+pub const MAX_FENCES_WITHOUT_READING: u8 = 12;
+
+/// How long the console may sleep before it must be woken to check the
+/// battery, or `None` if it needn't be woken at all. `charging` is psm's
+/// charging-enabled state *after* this poll's change (if any) was applied.
+pub fn wake_delay_secs(cfg: Config, pct: u32, charging: bool, plugged: Option<bool>, calibrating: bool) -> Option<u32> {
+    // Nothing to stop: limiter off, no limit, the feature switched off, a
+    // calibration that wants 100% anyway, charging already off, or on battery.
+    // An unknown charger state (read failed) counts as plugged: a needless
+    // wake-up is harmless, a missed one isn't.
+    if !cfg.enabled || cfg.limit >= 100 || !cfg.limit_in_sleep || calibrating || !charging || plugged == Some(false) {
+        return None;
+    }
+    let limit = cfg.limit as u32;
+    // At or above the limit with charging still on (turning it off failed):
+    // check again soon. Otherwise wake one point early, or right away when
+    // that close already.
+    let points_early = limit.saturating_sub(pct).saturating_sub(1);
+    Some(points_early.saturating_mul(FAST_SECS_PER_POINT).clamp(MIN_WAKE_SECS, MAX_WAKE_SECS))
+}
+
+/// What to do with the wake-up alarm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlarmOp {
+    /// Set it to go off this many seconds from now (replacing any earlier time).
+    Arm(u32),
+    /// Make sure it's off.
+    Cancel,
+    /// Leave it as it is.
+    Keep,
+}
+
+/// The per-poll alarm plan, free of I/O so it can be tested on a PC.
+///
+/// Each poll first calls `fence` (before touching the SD card or psm) and
+/// then, once it has a reading and has applied any charging change, `decide`.
+/// A poll without a usable reading skips `decide`, so the fence stays set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WakePlanner {
+    /// The last completed poll wanted an alarm set.
+    pub wanted: bool,
+    /// This poll's fence was set successfully.
+    fenced: bool,
+    /// Fences since the last `decide`.
+    undecided: u8,
+}
+
+impl WakePlanner {
+    pub const fn new() -> Self {
+        WakePlanner { wanted: false, fenced: false, undecided: 0 }
+    }
+
+    /// Start of a poll: re-arm the short safety alarm if one is wanted.
+    pub fn fence(&mut self, cfg: Config) -> AlarmOp {
+        self.fenced = false;
+        if !self.wanted {
+            return AlarmOp::Keep;
+        }
+        self.undecided = self.undecided.saturating_add(1);
+        if self.undecided > MAX_FENCES_WITHOUT_READING {
+            // Nothing to go on for too long: stop waking the console. The
+            // next usable reading decides afresh.
+            self.wanted = false;
+            return AlarmOp::Cancel;
+        }
+        if cfg.enabled && cfg.limit_in_sleep { AlarmOp::Arm(WAKE_FENCE_SECS) } else { AlarmOp::Keep }
+    }
+
+    /// Report whether the fence's `Arm` worked.
+    pub fn fence_result(&mut self, ok: bool) {
+        self.fenced = ok;
+    }
+
+    /// After a reading: `delay` is `wake_delay_secs` for this poll.
+    pub fn decide(&mut self, delay: Option<u32>) -> AlarmOp {
+        self.wanted = delay.is_some();
+        self.undecided = 0;
+        match delay {
+            // The fence already set exactly this.
+            Some(secs) if self.fenced && secs == WAKE_FENCE_SECS => AlarmOp::Keep,
+            Some(secs) => AlarmOp::Arm(secs),
+            None => AlarmOp::Cancel,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -433,6 +556,7 @@ impl Limiter {
 
 /// Back-off for retrying a failed `state.ini` save, so a save that keeps
 /// failing (read-only file, full card) isn't retried every 5 s forever.
+/// Also used for opening the wake-up alarm service (see alarm.rs).
 /// Waits 1, 2, 4, 8, 16, 32, then 60 polls (5 min) between attempts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SaveRetry {
@@ -442,6 +566,10 @@ pub struct SaveRetry {
 
 impl SaveRetry {
     pub const MAX_WAIT_POLLS: u32 = 60;
+
+    pub const fn new() -> Self {
+        SaveRetry { wait: 0, backoff: 0 }
+    }
 
     /// Call once per poll while a save is pending: true means try now.
     pub fn ready(&mut self) -> bool {
@@ -456,7 +584,7 @@ impl SaveRetry {
     /// Report the result of a save attempt.
     pub fn done(&mut self, ok: bool) {
         if ok {
-            *self = SaveRetry::default();
+            *self = SaveRetry::new();
         } else {
             self.wait = self.backoff.max(1);
             self.backoff = (self.wait * 2).min(Self::MAX_WAIT_POLLS);

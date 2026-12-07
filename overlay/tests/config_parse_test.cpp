@@ -48,12 +48,14 @@ bool unescape(const std::string &in, std::string *out) {
     return true;
 }
 
-// "-" means the file is rejected; otherwise "enabled,limit,calibrate_every,log".
+// "-" means the file is rejected; otherwise
+// "enabled,limit,calibrate_every,log,limit_in_sleep".
 std::string run(const std::string &text) {
     cfgparse::Config c;
     if (!cfgparse::parse(text.data(), text.size(), &c)) return "-";
     char b[48];
-    snprintf(b, sizeof(b), "%d,%d,%d,%d", c.enabled ? 1 : 0, c.limit, c.calibEvery, c.log ? 1 : 0);
+    snprintf(b, sizeof(b), "%d,%d,%d,%d,%d", c.enabled ? 1 : 0, c.limit, c.calibEvery, c.log ? 1 : 0,
+             c.limitInSleep ? 1 : 0);
     return b;
 }
 
@@ -66,9 +68,10 @@ int checkCutOffWrites(int *files) {
     for (int e = 0; e <= 1; e++)
         for (int limit = 20; limit <= 100; limit++)
             for (int ci = 0; ci < cfgparse::kNumCalibChoices; ci++)
-                for (int lg = 0; lg <= 1; lg++) {
-                    const cfgparse::Config want{e == 1, limit, cfgparse::kCalibChoices[ci], lg == 1};
-                    char text[112];
+                for (int lg = 0; lg <= 1; lg++)
+                for (int sl = 0; sl <= 1; sl++) {
+                    const cfgparse::Config want{e == 1, limit, cfgparse::kCalibChoices[ci], lg == 1, sl == 1};
+                    char text[128];
                     const int n = cfgparse::format(text, sizeof(text), want);
                     if (n <= 0 || n >= (int)sizeof(text)) {
                         printf("format: bad length %d\n", n);
@@ -81,7 +84,8 @@ int checkCutOffWrites(int *files) {
                         // The final newline is the only byte a complete read may lack.
                         const bool whole = k >= n - 1;
                         const bool same = ok && got.enabled == want.enabled && got.limit == want.limit &&
-                                          got.calibEvery == want.calibEvery && got.log == want.log;
+                                          got.calibEvery == want.calibEvery && got.log == want.log &&
+                                          got.limitInSleep == want.limitInSleep;
                         if (whole ? !same : ok) {
                             failed++;
                             printf("format: %.*s| (cut at %d of %d) read as %s\n", k, text, k, n,

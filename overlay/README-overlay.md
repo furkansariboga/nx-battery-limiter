@@ -1,7 +1,7 @@
 # Charge Limiter overlay
 
 Tesla/Ultrahand overlay (UI only) for the nx-charge-limit sysmodule.
-Name "Charge Limiter", author Asil, v1.0.0.
+Name "Charge Limiter", author Asil, v1.1.0.
 
 It shows battery %, charger state, whether the sysmodule
 (program id `0x420000000000BA77`) is running, and the battery calibration status. It also has a

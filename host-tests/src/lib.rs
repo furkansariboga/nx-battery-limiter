@@ -10,16 +10,16 @@ pub mod logic;
 mod tests {
     use super::logic::*;
 
-    const C80: Config = Config { enabled: true, limit: 80, calibrate_every: 10, log: false };
+    const C80: Config = Config { enabled: true, limit: 80, calibrate_every: 10, log: false, limit_in_sleep: true };
 
     #[test]
     fn parses_overlay_output() {
         assert_eq!(parse("[charge_limit]\nenabled=1\nlimit=80\n"), Some(C80));
         assert_eq!(
             parse("[charge_limit]\r\nenabled=0\r\nlimit=20\r\n"),
-            Some(Config { enabled: false, limit: 20, calibrate_every: 10, log: false })
+            Some(Config { enabled: false, limit: 20, calibrate_every: 10, log: false, limit_in_sleep: true })
         );
-        assert_eq!(parse("[charge_limit]\nlimit=100\nenabled=1"), Some(Config { enabled: true, limit: 100, calibrate_every: 10, log: false }));
+        assert_eq!(parse("[charge_limit]\nlimit=100\nenabled=1"), Some(Config { enabled: true, limit: 100, calibrate_every: 10, log: false, limit_in_sleep: true }));
         // A UTF-8 byte order mark at the start, as some Windows editors write.
         assert_eq!(parse("\u{FEFF}[charge_limit]\nenabled=1\nlimit=80\n"), Some(C80));
     }
@@ -49,13 +49,13 @@ mod tests {
 
     #[test]
     fn disabled_or_100_always_charges() {
-        assert!(want_charging(Config { enabled: false, limit: 20, calibrate_every: 10, log: false }, 99, false, false));
-        assert!(want_charging(Config { enabled: true, limit: 100, calibrate_every: 10, log: false }, 100, false, false));
+        assert!(want_charging(Config { enabled: false, limit: 20, calibrate_every: 10, log: false, limit_in_sleep: true }, 99, false, false));
+        assert!(want_charging(Config { enabled: true, limit: 100, calibrate_every: 10, log: false, limit_in_sleep: true }, 100, false, false));
     }
 
     #[test]
     fn minimum_limit_works() {
-        let c = Config { enabled: true, limit: 20, calibrate_every: 10, log: false };
+        let c = Config { enabled: true, limit: 20, calibrate_every: 10, log: false, limit_in_sleep: true };
         assert!(!want_charging(c, 20, true, false));
         assert!(want_charging(c, 18, false, false));
     }
@@ -567,7 +567,13 @@ mod tests {
             } else {
                 let mut f = want.split(',').map(|x| x.parse::<u8>().unwrap());
                 let mut next = || f.next().unwrap_or_else(|| panic!("line {}: bad expectation", i + 1));
-                Some(Config { enabled: next() == 1, limit: next(), calibrate_every: next(), log: next() == 1 })
+                Some(Config {
+                    enabled: next() == 1,
+                    limit: next(),
+                    calibrate_every: next(),
+                    log: next() == 1,
+                    limit_in_sleep: next() == 1,
+                })
             };
             assert_eq!(file_text(&buf[..n]).and_then(parse), want, "config_cases.txt line {}", i + 1);
             count += 1;
@@ -580,5 +586,326 @@ mod tests {
         assert!(parse("[charge_limit]\nenabled=1\nlimit=80\nlog=1\n").unwrap().log);
         assert!(!parse("[charge_limit]\nenabled=1\nlimit=80\nlog=0\n").unwrap().log);
         assert!(!parse("[charge_limit]\nenabled=1\nlimit=80\n").unwrap().log);
+    }
+
+    #[test]
+    fn parses_limit_in_sleep() {
+        let on = |t: &str| parse(t).unwrap().limit_in_sleep;
+        assert!(on("[charge_limit]\nenabled=1\nlimit=80\n")); // default on
+        assert!(!on("[charge_limit]\nenabled=1\nlimit=80\nlimit_in_sleep=0\n"));
+        assert!(on("[charge_limit]\nenabled=1\nlimit=80\nlimit_in_sleep=1\n"));
+        // A bad value is ignored, keeping an earlier one (or the default).
+        assert!(!on("[charge_limit]\nlimit_in_sleep=0\nlimit_in_sleep=x\nenabled=1\nlimit=80\n"));
+        assert!(on("[charge_limit]\nenabled=1\nlimit=80\nlimit_in_sleep=2\n"));
+        // Only inside [charge_limit].
+        assert!(on("[other]\nlimit_in_sleep=0\n[charge_limit]\nenabled=1\nlimit=80\n"));
+    }
+
+    #[test]
+    fn wake_delay_only_while_charging_below_limit() {
+        let plugged = Some(true);
+        // Charging below the limit: wake one point early at the fastest rate.
+        assert_eq!(wake_delay_secs(C80, 70, true, plugged, false), Some(9 * FAST_SECS_PER_POINT));
+        assert_eq!(wake_delay_secs(C80, 78, true, plugged, false), Some(MIN_WAKE_SECS));
+        assert_eq!(wake_delay_secs(C80, 79, true, plugged, false), Some(MIN_WAKE_SECS));
+        // Far away: capped.
+        assert_eq!(wake_delay_secs(C80, 0, true, plugged, false), Some(MAX_WAKE_SECS));
+        // At or past the limit but charging still on (turning it off failed): retry soon.
+        assert_eq!(wake_delay_secs(C80, 80, true, plugged, false), Some(MIN_WAKE_SECS));
+        assert_eq!(wake_delay_secs(C80, 100, true, plugged, false), Some(MIN_WAKE_SECS));
+        // Unknown charger state counts as plugged.
+        assert_eq!(wake_delay_secs(C80, 79, true, None, false), Some(MIN_WAKE_SECS));
+        // No alarm: charging off, on battery, calibrating, limiter off, 100%, feature off.
+        assert_eq!(wake_delay_secs(C80, 70, false, plugged, false), None);
+        assert_eq!(wake_delay_secs(C80, 70, true, Some(false), false), None);
+        assert_eq!(wake_delay_secs(C80, 70, true, plugged, true), None);
+        assert_eq!(wake_delay_secs(Config { enabled: false, ..C80 }, 70, true, plugged, false), None);
+        assert_eq!(wake_delay_secs(Config { limit: 100, ..C80 }, 70, true, plugged, false), None);
+        assert_eq!(wake_delay_secs(Config { limit_in_sleep: false, ..C80 }, 70, true, plugged, false), None);
+    }
+
+    #[test]
+    fn wake_delay_never_lets_the_fastest_charge_pass_the_limit() {
+        // For every limit and starting point, charging at FAST_SECS_PER_POINT
+        // for the whole delay must leave the battery below the limit, unless
+        // it was already within one point (then the delay is the minimum).
+        for limit in 20u8..100 {
+            let cfg = Config { limit, ..C80 };
+            for pct in 0..limit as u32 {
+                let d = wake_delay_secs(cfg, pct, true, Some(true), false).unwrap();
+                assert!((MIN_WAKE_SECS..=MAX_WAKE_SECS).contains(&d));
+                let gained = d / FAST_SECS_PER_POINT;
+                if d > MIN_WAKE_SECS {
+                    assert!(pct + gained < limit as u32, "limit {} pct {} delay {}", limit, pct, d);
+                }
+            }
+        }
+        // The fence is the shortest delay, so it never pushes a wake-up later.
+        assert_eq!(WAKE_FENCE_SECS, MIN_WAKE_SECS);
+    }
+
+    #[test]
+    fn save_retry_new_matches_default() {
+        assert_eq!(SaveRetry::new(), SaveRetry::default());
+    }
+}
+
+/// Simulates the sysmodule's main loop (fence, reading, `Limiter::step`,
+/// `wake_delay_secs`, `WakePlanner`) against a console that charges, falls
+/// asleep and is woken by the alarm for a short moment, as described for
+/// `time:al` wake-up alarms. Checks that sleep never carries the battery past
+/// the limit and that a settled console isn't woken for nothing.
+#[cfg(test)]
+mod sleep_sim {
+    use super::logic::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            // xorshift64*
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn range(&mut self, lo: u64, hi: u64) -> u64 {
+            lo + self.next() % (hi - lo + 1)
+        }
+    }
+
+    const MS_PER_POLL: u64 = 5_000;
+    /// Time a poll needs awake after its fence (SD card + psm reads).
+    const MS_POLL_BODY: u64 = 200;
+
+    struct Console {
+        now: u64,
+        /// Charge in thousandths of a point.
+        milli_pct: u64,
+        ms_per_point: u64,
+        charging: bool,
+        plugged: bool,
+        asleep: bool,
+        /// When the console falls asleep next (if awake) or the user wakes it (if asleep).
+        next_switch: u64,
+        alarm_at: Option<u64>,
+        alarm_wakes: u32,
+        max_pct: u32,
+    }
+
+    impl Console {
+        fn pct(&self) -> u32 {
+            (self.milli_pct / 1000).min(100) as u32
+        }
+        /// Runs the console forward to `until`, with sleep and alarm wake-ups.
+        fn advance(&mut self, until: u64, rng: &mut Rng, short_wake_ms: (u64, u64)) {
+            while self.now < until {
+                let mut step_to = until.min(self.next_switch);
+                if let (true, Some(a)) = (self.asleep, self.alarm_at) {
+                    step_to = step_to.min(a);
+                }
+                let dt = step_to.saturating_sub(self.now);
+                if self.charging && self.plugged && self.milli_pct < 100_000 {
+                    self.milli_pct = (self.milli_pct + dt * 1000 / self.ms_per_point).min(100_000);
+                }
+                self.now = step_to;
+                self.max_pct = self.max_pct.max(self.pct());
+                if self.asleep && self.alarm_at.is_some_and(|a| a <= self.now) {
+                    // The alarm goes off once and wakes the console briefly.
+                    self.alarm_at = None;
+                    self.asleep = false;
+                    self.alarm_wakes += 1;
+                    self.next_switch = self.now + rng.range(short_wake_ms.0, short_wake_ms.1);
+                } else if self.now >= self.next_switch {
+                    self.asleep = !self.asleep;
+                    self.next_switch = self.now
+                        + if self.asleep { rng.range(60_000, 8 * 3_600_000) } else { rng.range(1_000, 1_800_000) };
+                }
+            }
+        }
+        /// Would the console stay awake for `ms` from now?
+        fn awake_for(&self, ms: u64) -> bool {
+            !self.asleep && self.next_switch >= self.now + ms
+        }
+        fn apply(&mut self, op: AlarmOp) -> bool {
+            match op {
+                AlarmOp::Arm(secs) => self.alarm_at = Some(self.now + secs as u64 * 1000),
+                AlarmOp::Cancel => self.alarm_at = None,
+                AlarmOp::Keep => {}
+            }
+            true
+        }
+    }
+
+    /// One run of two simulated days; returns (highest %, alarm wake-ups, limit).
+    fn run(seed: u64, short_wake_ms: (u64, u64), timer_counts_in_sleep: bool) -> (u32, u32, u8) {
+        let mut rng = Rng(seed | 1);
+        let limit = rng.range(20, 99) as u8;
+        let cfg = Config { enabled: true, limit, calibrate_every: 0, log: false, limit_in_sleep: true };
+        let mut c = Console {
+            now: 0,
+            milli_pct: rng.range(0, 100_000),
+            // Never faster than FAST_SECS_PER_POINT allows for.
+            ms_per_point: rng.range(FAST_SECS_PER_POINT as u64 * 1000 + 1, 200_000),
+            charging: true,
+            plugged: true,
+            asleep: false,
+            next_switch: rng.range(1_000, 600_000),
+            alarm_at: None,
+            alarm_wakes: 0,
+            max_pct: 0,
+        };
+        let mut lim = Limiter::new(Calib::default());
+        let mut plan = WakePlanner::new();
+        let mut last_read = 0u64;
+        let end = 48 * 3_600_000;
+        let mut next_poll = 0u64;
+        let mut skipped_last = false;
+        while c.now < end {
+            // The poll thread runs once its timer is up and the console is awake.
+            if c.asleep || c.now < next_poll {
+                let target = if c.asleep { c.now + 100 } else { next_poll };
+                let before_asleep = c.asleep;
+                let t0 = c.now;
+                c.advance(target, &mut rng, short_wake_ms);
+                if !timer_counts_in_sleep && before_asleep {
+                    // The poll thread's timer stood still while asleep.
+                    next_poll += c.now - t0;
+                }
+                continue;
+            }
+            // Fence first.
+            let op = plan.fence(cfg);
+            if let AlarmOp::Arm(_) = op {
+                let ok = c.apply(op);
+                plan.fence_result(ok);
+            } else {
+                c.apply(op);
+            }
+            if c.awake_for(MS_POLL_BODY) {
+                c.advance(c.now + MS_POLL_BODY, &mut rng, short_wake_ms);
+                skipped_last = false;
+            } else {
+                // Falls asleep mid-poll: the reads finish on the next wake-up,
+                // having taken longer than 1 s, so main.rs skips the poll,
+                // but never two in a row.
+                c.advance(c.now + 1, &mut rng, short_wake_ms);
+                while c.asleep {
+                    c.advance(c.now + 100, &mut rng, short_wake_ms);
+                }
+                if !skipped_last {
+                    skipped_last = true;
+                    next_poll = c.now + MS_PER_POLL;
+                    continue;
+                }
+                skipped_last = false;
+            }
+            // A psm read fails now and then: no decision, the fence stays.
+            if rng.range(0, 50) != 0 {
+                let gap = c.now - last_read;
+                last_read = c.now;
+                let r = Reading {
+                    pct: c.pct(),
+                    enabled: c.charging,
+                    plugged: Some(c.plugged),
+                    unseen_polls: unseen_polls(gap * 19_200, 5 * 19_200_000),
+                };
+                let st = lim.step(cfg, r);
+                if let Some(want) = st.set_charging {
+                    c.charging = want;
+                    lim.applied(want);
+                }
+                let delay = wake_delay_secs(cfg, r.pct, c.charging, r.plugged, lim.calib.pending);
+                let op = plan.decide(delay);
+                c.apply(op);
+            }
+            next_poll = c.now + MS_PER_POLL;
+        }
+        (c.max_pct, c.alarm_wakes, limit)
+    }
+
+    /// A run that starts below the limit, so the limit is the ceiling.
+    fn run_below(seed: u64, short_wake_ms: (u64, u64), timer_counts_in_sleep: bool) -> (u32, u32, u32) {
+        // Re-roll until the start is below the limit, using the same generator as `run`.
+        let mut s = seed;
+        loop {
+            let mut rng = Rng(s | 1);
+            let limit = rng.range(20, 99);
+            let start = rng.range(0, 100_000) / 1000;
+            if start < limit {
+                let (max_seen, wakes, l) = run(s, short_wake_ms, timer_counts_in_sleep);
+                return (max_seen, wakes, l as u32);
+            }
+            s = s.wrapping_add(1_000_003);
+        }
+    }
+
+    #[test]
+    fn sleep_stops_at_the_limit_with_short_wakes() {
+        let mut total_wakes = 0;
+        for seed in 1..400u64 {
+            let (max_seen, wakes, limit) = run_below(seed, (50, 15_000), true);
+            assert!(max_seen <= limit, "seed {}: reached {}% with limit {}%", seed, max_seen, limit);
+            total_wakes += wakes;
+        }
+        assert!(total_wakes > 0, "the alarm was never used");
+    }
+
+    #[test]
+    fn sleep_stops_at_the_limit_if_the_poll_timer_pauses_in_sleep() {
+        // If the system tick (and with it the poll thread's timer) stood still
+        // in sleep, a poll could come up to 5 s after waking; wake windows
+        // longer than that still work.
+        for seed in 1..400u64 {
+            let (max_seen, _, limit) = run_below(seed, (5_300, 15_000), false);
+            assert!(max_seen <= limit, "seed {}: reached {}% with limit {}%", seed, max_seen, limit);
+        }
+    }
+
+    #[test]
+    fn settled_console_is_not_woken() {
+        // Held at the limit with charging off: no alarm is wanted.
+        let cfg = Config { enabled: true, limit: 80, calibrate_every: 0, log: false, limit_in_sleep: true };
+        let mut plan = WakePlanner::new();
+        assert_eq!(plan.fence(cfg), AlarmOp::Keep);
+        assert_eq!(plan.decide(wake_delay_secs(cfg, 80, false, Some(true), false)), AlarmOp::Cancel);
+        assert_eq!(plan.fence(cfg), AlarmOp::Keep);
+    }
+
+    #[test]
+    fn planner_arms_when_the_fence_failed() {
+        let cfg = Config { enabled: true, limit: 80, calibrate_every: 0, log: false, limit_in_sleep: true };
+        let mut plan = WakePlanner::new();
+        assert_eq!(plan.decide(Some(MIN_WAKE_SECS)), AlarmOp::Arm(MIN_WAKE_SECS));
+        assert_eq!(plan.fence(cfg), AlarmOp::Arm(WAKE_FENCE_SECS));
+        plan.fence_result(false);
+        assert_eq!(plan.decide(Some(WAKE_FENCE_SECS)), AlarmOp::Arm(WAKE_FENCE_SECS));
+        // With the fence set, the same delay needs no second call...
+        assert_eq!(plan.fence(cfg), AlarmOp::Arm(WAKE_FENCE_SECS));
+        plan.fence_result(true);
+        assert_eq!(plan.decide(Some(WAKE_FENCE_SECS)), AlarmOp::Keep);
+        // ...but a longer one does, and none cancels.
+        assert_eq!(plan.fence(cfg), AlarmOp::Arm(WAKE_FENCE_SECS));
+        plan.fence_result(true);
+        assert_eq!(plan.decide(Some(600)), AlarmOp::Arm(600));
+        assert_eq!(plan.fence(cfg), AlarmOp::Arm(WAKE_FENCE_SECS));
+        plan.fence_result(true);
+        assert_eq!(plan.decide(None), AlarmOp::Cancel);
+        assert_eq!(plan.fence(cfg), AlarmOp::Keep);
+        // No usable reading for too long: the fence gives up.
+        assert_eq!(plan.decide(Some(600)), AlarmOp::Arm(600));
+        for _ in 0..MAX_FENCES_WITHOUT_READING {
+            assert_eq!(plan.fence(cfg), AlarmOp::Arm(WAKE_FENCE_SECS));
+            plan.fence_result(true);
+        }
+        assert_eq!(plan.fence(cfg), AlarmOp::Cancel);
+        assert!(!plan.wanted);
+        assert_eq!(plan.fence(cfg), AlarmOp::Keep);
+        // A reading starts over.
+        assert_eq!(plan.decide(Some(600)), AlarmOp::Arm(600));
+        assert_eq!(plan.fence(cfg), AlarmOp::Arm(WAKE_FENCE_SECS));
+        // Turning the feature off stops the fence straight away.
+        assert_eq!(plan.decide(Some(600)), AlarmOp::Arm(600));
+        assert_eq!(plan.fence(Config { limit_in_sleep: false, ..cfg }), AlarmOp::Keep);
+        assert_eq!(plan.fence(Config { enabled: false, ..cfg }), AlarmOp::Keep);
     }
 }

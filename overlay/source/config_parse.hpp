@@ -24,6 +24,7 @@ struct Config {
     int limit;
     int calibEvery;
     bool log;
+    bool limitInSleep;  // optional key, default on
 };
 
 // A slice of the file buffer (no copies, embedded NULs are fine).
@@ -110,7 +111,7 @@ inline bool parse(const char *buf, size_t n, Config *out) {
         n -= 3;
     }
     bool inSection = false, haveE = false, haveL = false;
-    bool enabled = false, log = false;
+    bool enabled = false, log = false, limitInSleep = true;
     int limit = 0, calibEvery = kDefaultCalibEvery;
     size_t i = 0;
     while (i < n) {  // lines split at '\n', like str::lines()
@@ -140,13 +141,17 @@ inline bool parse(const char *buf, size_t n, Config *out) {
             haveL = true;
         } else if (k.eq("log")) {
             log = v.eq("1");
+        } else if (k.eq("limit_in_sleep")) {
+            // Optional: only 0 and 1 count, anything else keeps the earlier value.
+            if (v.eq("0")) limitInSleep = false;
+            else if (v.eq("1")) limitInSleep = true;
         } else if (k.eq("calibrate_every")) {
             // Optional: a bad value is ignored, keeping any earlier one.
             if (parseUnsigned(v, 0xFFFFFFFFull, &x)) calibEvery = snapCalibEvery(x);
         }
     }
     if (!haveE || !haveL) return false;
-    *out = Config{enabled, limit, calibEvery, log};
+    *out = Config{enabled, limit, calibEvery, log, limitInSleep};
     return true;
 }
 
@@ -156,8 +161,8 @@ inline bool parse(const char *buf, size_t n, Config *out) {
 // rejected, because it lacks `limit` or has a cut-off one below 20. With
 // `calibrate_every` last, "calibrate_every=20" cut to "=2" would read as Off.
 inline int format(char *out, size_t size, const Config &c) {
-    return snprintf(out, size, "[charge_limit]\ncalibrate_every=%d\nlog=%d\nenabled=%d\nlimit=%d\n",
-                    c.calibEvery, c.log ? 1 : 0, c.enabled ? 1 : 0, c.limit);
+    return snprintf(out, size, "[charge_limit]\ncalibrate_every=%d\nlog=%d\nlimit_in_sleep=%d\nenabled=%d\nlimit=%d\n",
+                    c.calibEvery, c.log ? 1 : 0, c.limitInSleep ? 1 : 0, c.enabled ? 1 : 0, c.limit);
 }
 
 }  // namespace cfgparse

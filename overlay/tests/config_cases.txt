@@ -2,19 +2,22 @@
 # Shared by overlay/tests/config_parse_test.cpp and host-tests (Rust), so the
 # overlay's and the sysmodule's config.ini parsers are held to the same cases.
 # Format: <expected> TAB <file contents>, with \n \r \t \v \0 \\ \xHH escapes.
-# <expected> is "-" (file rejected) or enabled,limit,calibrate_every,log.
+# <expected> is "-" (file rejected) or enabled,limit,calibrate_every,log,limit_in_sleep.
 
 # What the overlay writes. limit comes last, so a copy read before it is
 # completely written is rejected (config_parse_test.cpp checks every cut).
-1,80,10,0	[charge_limit]\ncalibrate_every=10\nlog=0\nenabled=1\nlimit=80\n
-0,20,0,1	[charge_limit]\ncalibrate_every=0\nlog=1\nenabled=0\nlimit=20\n
-1,100,20,0	[charge_limit]\ncalibrate_every=20\nlog=0\nenabled=1\nlimit=100
+1,80,10,0,1	[charge_limit]\ncalibrate_every=10\nlog=0\nlimit_in_sleep=1\nenabled=1\nlimit=80\n
+1,80,10,0,0	[charge_limit]\ncalibrate_every=10\nlog=0\nlimit_in_sleep=0\nenabled=1\nlimit=80\n
+-	[charge_limit]\ncalibrate_every=10\nlog=0\nlimit_in_sleep=0\nenabled=1\nlimit=8
+1,80,10,0,1	[charge_limit]\ncalibrate_every=10\nlog=0\nenabled=1\nlimit=80\n
+0,20,0,1,1	[charge_limit]\ncalibrate_every=0\nlog=1\nenabled=0\nlimit=20\n
+1,100,20,0,1	[charge_limit]\ncalibrate_every=20\nlog=0\nenabled=1\nlimit=100
 -	[charge_limit]\ncalibrate_every=20\nlog=0\nenabled=1\nlimit=10
 -	[charge_limit]\ncalibrate_every=10\nlog=0\nenabled=1\nlimit=8
 # Earlier versions wrote enabled and limit first.
-1,80,10,0	[charge_limit]\nenabled=1\nlimit=80\ncalibrate_every=10\nlog=0\n
-0,20,10,0	[charge_limit]\r\nenabled=0\r\nlimit=20\r\n
-1,100,10,0	[charge_limit]\nlimit=100\nenabled=1
+1,80,10,0,1	[charge_limit]\nenabled=1\nlimit=80\ncalibrate_every=10\nlog=0\n
+0,20,10,0,1	[charge_limit]\r\nenabled=0\r\nlimit=20\r\n
+1,100,10,0,1	[charge_limit]\nlimit=100\nenabled=1
 
 # Rejected files.
 -	
@@ -32,11 +35,11 @@
 -	[charge_limit]\nenabled=1\nlimit=80\nenabled=x\n
 
 # Number forms Rust's u8/u32 parsing accepts.
-1,80,10,0	[charge_limit]\nenabled=1\nlimit=+80\n
-1,80,10,0	[charge_limit]\nenabled=1\nlimit=00080\n
+1,80,10,0,1	[charge_limit]\nenabled=1\nlimit=+80\n
+1,80,10,0,1	[charge_limit]\nenabled=1\nlimit=00080\n
 
 # Spaces, tabs, CR and LF are trimmed around lines, keys and values...
-1,80,10,0	 [charge_limit] \n\t enabled = 1 \r\n limit\t=\t80\n
+1,80,10,0,1	 [charge_limit] \n\t enabled = 1 \r\n limit\t=\t80\n
 
 # ...but no other whitespace (Rust's str::trim would also strip these).
 -	[charge_limit]\nenabled=1\nlimit=\v80\n
@@ -44,32 +47,32 @@
 -	[charge_limit]\nenabled=1\nlimit=\x0c80\n
 
 # Later lines win; sections can switch.
-1,60,10,0	[charge_limit]\nenabled=0\nlimit=50\nenabled=1\nlimit=60\n
-1,70,10,0	[charge_limit]\nenabled=1\n[x]\nlimit=10\n[charge_limit]\nlimit=70\n
-1,70,10,0	[charge_limit]\nenabled=1\nlimit=70\n[x]\nenabled=9\n
+1,60,10,0,1	[charge_limit]\nenabled=0\nlimit=50\nenabled=1\nlimit=60\n
+1,70,10,0,1	[charge_limit]\nenabled=1\n[x]\nlimit=10\n[charge_limit]\nlimit=70\n
+1,70,10,0,1	[charge_limit]\nenabled=1\nlimit=70\n[x]\nenabled=9\n
 
 # calibrate_every: snapped to 0/5/10/20/40; a bad value is ignored.
-1,80,10,0	[charge_limit]\nenabled=1\nlimit=80\ncalibrate_every=15\n
-1,80,20,0	[charge_limit]\nenabled=1\nlimit=80\ncalibrate_every=16\n
-1,80,0,0	[charge_limit]\nenabled=1\nlimit=80\ncalibrate_every=2\n
-1,80,40,0	[charge_limit]\nenabled=1\nlimit=80\ncalibrate_every=1000\n
-1,80,40,0	[charge_limit]\nenabled=1\nlimit=80\ncalibrate_every=4294967295\n
-1,80,10,0	[charge_limit]\nenabled=1\nlimit=80\ncalibrate_every=4294967296\n
-1,80,10,0	[charge_limit]\nenabled=1\nlimit=80\ncalibrate_every=-0\n
-1,80,5,0	[charge_limit]\nenabled=1\nlimit=80\ncalibrate_every=+5\n
-1,80,10,0	[charge_limit]\nenabled=1\nlimit=80\ncalibrate_every=xx\n
-1,80,5,0	[charge_limit]\nenabled=1\nlimit=80\ncalibrate_every=5\ncalibrate_every=xx\n
+1,80,10,0,1	[charge_limit]\nenabled=1\nlimit=80\ncalibrate_every=15\n
+1,80,20,0,1	[charge_limit]\nenabled=1\nlimit=80\ncalibrate_every=16\n
+1,80,0,0,1	[charge_limit]\nenabled=1\nlimit=80\ncalibrate_every=2\n
+1,80,40,0,1	[charge_limit]\nenabled=1\nlimit=80\ncalibrate_every=1000\n
+1,80,40,0,1	[charge_limit]\nenabled=1\nlimit=80\ncalibrate_every=4294967295\n
+1,80,10,0,1	[charge_limit]\nenabled=1\nlimit=80\ncalibrate_every=4294967296\n
+1,80,10,0,1	[charge_limit]\nenabled=1\nlimit=80\ncalibrate_every=-0\n
+1,80,5,0,1	[charge_limit]\nenabled=1\nlimit=80\ncalibrate_every=+5\n
+1,80,10,0,1	[charge_limit]\nenabled=1\nlimit=80\ncalibrate_every=xx\n
+1,80,5,0,1	[charge_limit]\nenabled=1\nlimit=80\ncalibrate_every=5\ncalibrate_every=xx\n
 
 # log is on only for exactly "1".
-1,80,10,1	[charge_limit]\nenabled=1\nlimit=80\nlog=1\n
-1,80,10,0	[charge_limit]\nenabled=1\nlimit=80\nlog=yes\n
-1,80,10,0	[charge_limit]\nenabled=1\nlimit=80\nlog=1\nlog=2\n
+1,80,10,1,1	[charge_limit]\nenabled=1\nlimit=80\nlog=1\n
+1,80,10,0,1	[charge_limit]\nenabled=1\nlimit=80\nlog=yes\n
+1,80,10,0,1	[charge_limit]\nenabled=1\nlimit=80\nlog=1\nlog=2\n
 
 # Only the first '=' splits.
-1,80,10,0	[charge_limit]\nenabled=1\nlimit=80\nlog==1\n
+1,80,10,0,1	[charge_limit]\nenabled=1\nlimit=80\nlog==1\n
 
 # NUL bytes are ordinary characters; a bare CR doesn't end a line.
-1,80,10,0	[charge_limit]\nenabled=1\nlimit=80\n\0\n
+1,80,10,0,1	[charge_limit]\nenabled=1\nlimit=80\n\0\n
 -	[charge_limit]\nenabled=1\0\nlimit=80\n
 -	[charge_limit]\nenabled=1\rlimit=80\n
 
@@ -79,21 +82,33 @@
 -	[charge_limit]\nenabled=1\nlimit=80\n#\xed\xa0\x80\n
 -	[charge_limit]\nenabled=1\nlimit=80\n#\xf4\x90\x80\x80\n
 -	[charge_limit]\nenabled=1\nlimit=80\n#\xe2\x82\n
-1,80,10,0	[charge_limit]\nenabled=1\nlimit=80\n#\xe2\x82\xac\xf0\x9f\x94\x8b\n
+1,80,10,0,1	[charge_limit]\nenabled=1\nlimit=80\n#\xe2\x82\xac\xf0\x9f\x94\x8b\n
 
 # 160 bytes or more is ignored (the sysmodule reads 160 and treats a full read as cut off).
-1,80,10,0	[charge_limit]\nenabled=1\nlimit=80\n############################################################################################################################\n
+1,80,10,0,1	[charge_limit]\nenabled=1\nlimit=80\n############################################################################################################################\n
 -	[charge_limit]\nenabled=1\nlimit=80\n#############################################################################################################################\n
 
 # A UTF-8 byte order mark at the very start is skipped (some Windows editors
 # write one). Only one, and only there; it still counts toward the 160 bytes.
-1,60,10,0	\xEF\xBB\xBF[charge_limit]\nenabled=1\nlimit=60\n
-1,60,10,0	\xEF\xBB\xBF[charge_limit]\r\nenabled=1\r\nlimit=60\r\n
+1,60,10,0,1	\xEF\xBB\xBF[charge_limit]\nenabled=1\nlimit=60\n
+1,60,10,0,1	\xEF\xBB\xBF[charge_limit]\r\nenabled=1\r\nlimit=60\r\n
 -	\xEF\xBB\xBF\xEF\xBB\xBF[charge_limit]\nenabled=1\nlimit=60\n
-1,60,10,0	\xEF\xBB\xBF \n[charge_limit]\nenabled=1\nlimit=60\n
+1,60,10,0,1	\xEF\xBB\xBF \n[charge_limit]\nenabled=1\nlimit=60\n
 -	 \xEF\xBB\xBF[charge_limit]\nenabled=1\nlimit=60\n
 -	[charge_limit]\n\xEF\xBB\xBFenabled=1\nlimit=60\n
 -	\xEF\xBB\xBF
 -	\xEF\xBB[charge_limit]\nenabled=1\nlimit=60\n
-1,80,10,0	\xEF\xBB\xBF[charge_limit]\nenabled=1\nlimit=80\n##########################################################################################################################
+1,80,10,0,1	\xEF\xBB\xBF[charge_limit]\nenabled=1\nlimit=80\n##########################################################################################################################
 -	\xEF\xBB\xBF[charge_limit]\nenabled=1\nlimit=80\n###########################################################################################################################
+
+# limit_in_sleep (optional, default 1): only 0 and 1 count, anything else is
+# ignored and keeps an earlier value; outside [charge_limit] it's ignored.
+1,80,10,0,1	[charge_limit]\nenabled=1\nlimit=80\nlimit_in_sleep=2\n
+1,80,10,0,1	[charge_limit]\nenabled=1\nlimit=80\nlimit_in_sleep=\n
+1,80,10,0,0	[charge_limit]\nenabled=1\nlimit=80\n limit_in_sleep \t= 0 \r\n
+1,80,10,0,0	[charge_limit]\nlimit_in_sleep=0\nlimit_in_sleep=yes\nenabled=1\nlimit=80\n
+1,80,10,0,1	[charge_limit]\nlimit_in_sleep=0\nlimit_in_sleep=1\nenabled=1\nlimit=80\n
+1,80,10,0,1	[x]\nlimit_in_sleep=0\n[charge_limit]\nenabled=1\nlimit=80\n
+1,80,10,0,1	[charge_limit]\nenabled=1\nlimit=80\nlimit_in_sleep=+0\n
+1,80,10,0,1	[charge_limit]\nenabled=1\nlimit=80\nlimit_in_sleep=00\n
+-	[charge_limit]\nlimit_in_sleep=0\nenabled=1\n
