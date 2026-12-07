@@ -164,10 +164,12 @@ void loadState() {
 
 // Charging is off where the limiter would keep it off: running, enabled,
 // no calibration, and the battery at the limit or inside the 2-point band
-// below it (the sysmodule's HYSTERESIS). Otherwise something else paused it.
+// below it (the sysmodule's HYSTERESIS), or on battery with "Limit during
+// sleep" on. Otherwise something else paused it.
 bool pausedByLimiter() {
-    return g_sysRunning && g_enabled && g_limit < kMaxLimit && !g_calibPending &&
-           g_batteryOk && (int)g_battery + 2 > g_limit;
+    if (!g_sysRunning || !g_enabled || g_limit >= kMaxLimit || g_calibPending) return false;
+    if (g_limitInSleep && g_chargerOk && !g_charger) return true;
+    return g_batteryOk && (int)g_battery + 2 > g_limit;
 }
 
 bool touchFile(const char *path) {

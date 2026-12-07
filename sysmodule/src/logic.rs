@@ -175,6 +175,10 @@ pub const BACKUP_AFTER_SECS: u32 = MIN_WAKE_SECS;
 /// sleep. If it did, keep checking at every sleep; if it didn't, stop
 /// (see `SleepWatch`). Two points at the fastest rate, at most.
 pub const HELD_CHECK_SECS: u32 = 2 * FAST_SECS_PER_POINT;
+/// On battery, charging is kept off (see `Limiter::step`) and the console is
+/// woken this often in sleep, so a charger connected while it sleeps starts
+/// charging within this time instead of never, and never unwatched.
+pub const BATTERY_CHECK_SECS: u32 = MAX_WAKE_SECS;
 /// Polls in a row without a usable reading (psm failing, or each one cut
 /// short by sleep) after which the safety alarm is dropped, so a console
 /// whose charger state we can no longer see isn't woken every 30 s forever.
@@ -198,10 +202,14 @@ pub fn wake_delay_secs(
     calibrating: bool,
     held_quiet: bool,
 ) -> Option<u32> {
-    // An unknown charger state (read failed) counts as plugged: a needless
-    // wake-up is harmless, a missed one isn't.
-    if !sleep_limited(cfg, calibrating) || plugged == Some(false) {
+    if !sleep_limited(cfg, calibrating) {
         return None;
+    }
+    // On battery: check now and then for a charger connected in sleep. An
+    // unknown charger state (read failed) counts as plugged: a needless
+    // wake-up is harmless, a missed one isn't.
+    if plugged == Some(false) {
+        return Some(BATTERY_CHECK_SECS);
     }
     if !charging {
         // Held at the limit: one check after falling asleep, unless an
@@ -646,7 +654,13 @@ impl Limiter {
         self.sleep.observe(cfg, self.calib.pending, &r, self.last_pct);
         self.last_pct = Some(r.pct);
 
-        let want = if cfg.enabled || self.we_disabled {
+        let want = if cfg.enabled && r.plugged == Some(false) && sleep_limited(cfg, self.calib.pending) {
+            // On battery, keep charging off: a charger connected while the
+            // console sleeps then can't charge it unwatched. The next poll
+            // on the charger (awake, or woken by BATTERY_CHECK_SECS) turns
+            // it on if the battery is below the limit.
+            false
+        } else if cfg.enabled || self.we_disabled {
             want_charging(cfg, r.pct, r.enabled, self.calib.pending)
         } else {
             // Limiter off and charging isn't ours: stay hands-off.

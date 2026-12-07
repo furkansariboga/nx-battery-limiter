@@ -619,9 +619,10 @@ mod tests {
         assert_eq!(wake_delay_secs(C80, 80, false, plugged, false, false), Some(HELD_CHECK_SECS));
         assert_eq!(wake_delay_secs(C80, 79, false, None, false, false), Some(HELD_CHECK_SECS));
         assert_eq!(wake_delay_secs(C80, 80, false, plugged, false, true), None);
-        assert_eq!(wake_delay_secs(C80, 80, false, Some(false), false, false), None);
-        // No alarm: on battery, calibrating, limiter off, 100%, feature off.
-        assert_eq!(wake_delay_secs(C80, 70, true, Some(false), false, false), None);
+        assert_eq!(wake_delay_secs(C80, 80, false, Some(false), false, false), Some(BATTERY_CHECK_SECS));
+        // On battery: a slow check for a charger connected in sleep.
+        // No alarm: calibrating, limiter off, 100%, feature off.
+        assert_eq!(wake_delay_secs(C80, 70, true, Some(false), false, false), Some(BATTERY_CHECK_SECS));
         assert_eq!(wake_delay_secs(C80, 70, true, plugged, true, false), None);
         assert_eq!(wake_delay_secs(Config { enabled: false, ..C80 }, 70, true, plugged, false, false), None);
         assert_eq!(wake_delay_secs(Config { limit: 100, ..C80 }, 70, true, plugged, false, false), None);
@@ -965,6 +966,50 @@ mod sleep_sim {
     }
 
     #[test]
+    fn plugging_in_while_asleep_never_passes_the_limit() {
+        // The charger comes and goes, awake and asleep. Charging is kept off
+        // on battery, so a charger connected in sleep only charges once a
+        // check has seen it.
+        let w = World { plug_changes: true, ..BASE };
+        let mut reached = 0;
+        for seed in 1..400u64 {
+            let (max_seen, _, limit) = run_below(seed, w);
+            assert!(max_seen <= limit, "seed {}: reached {}% with limit {}%", seed, max_seen, limit);
+            reached += (max_seen == limit) as u32;
+        }
+        assert!(reached > 100, "only {} runs reached the limit", reached);
+    }
+
+    #[test]
+    fn charging_is_kept_off_on_battery() {
+        let cfg = Config { enabled: true, limit: 80, calibrate_every: 0, log: false, limit_in_sleep: true };
+        let rd = |pct, enabled, plugged| Reading { pct, enabled, plugged: Some(plugged), unseen_polls: 0 };
+        let mut lim = Limiter::new(Calib::default());
+        assert_eq!(lim.step(cfg, rd(50, true, true)).set_charging, None);
+        assert_eq!(lim.step(cfg, rd(50, true, false)).set_charging, Some(false));
+        lim.applied(false);
+        assert_eq!(lim.wake_delay(cfg, &rd(50, false, false), false), Some(BATTERY_CHECK_SECS));
+        // Back on the charger below the band: on again.
+        assert_eq!(lim.step(cfg, rd(50, false, true)).set_charging, Some(true));
+        lim.applied(true);
+        // Not without the sleep feature, and not while calibrating.
+        let no_sleep = Config { limit_in_sleep: false, ..cfg };
+        assert_eq!(lim.step(no_sleep, rd(50, true, false)).set_charging, None);
+        assert_eq!(lim.wake_delay(no_sleep, &rd(50, true, false), true), None);
+        lim.calib.request();
+        assert_eq!(lim.step(cfg, rd(50, true, false)).set_charging, None);
+        // Unknown charger state: left to the usual rules.
+        lim.calib.cancel();
+        let unknown = Reading { plugged: None, ..rd(50, true, false) };
+        assert_eq!(lim.step(cfg, unknown).set_charging, None);
+        // Turning the limiter off hands charging back.
+        assert_eq!(lim.step(cfg, rd(50, true, false)).set_charging, Some(false));
+        lim.applied(false);
+        let off = Config { enabled: false, ..cfg };
+        assert_eq!(lim.step(off, rd(50, false, false)).set_charging, Some(true));
+    }
+
+    #[test]
     fn settled_console_is_woken_once_then_left_alone() {
         // Held at the limit, charging off, asleep for a day with nobody
         // waking it: one check, then no more wake-ups.
@@ -1008,7 +1053,7 @@ mod sleep_sim {
         // Unplugged: forgotten.
         let off = Reading { plugged: Some(false), ..rd(80, false, 0) };
         lim.step(cfg, off);
-        assert_eq!(lim.wake_delay(cfg, &off, false), None);
+        assert_eq!(lim.wake_delay(cfg, &off, false), Some(BATTERY_CHECK_SECS));
         lim.step(cfg, rd(80, false, 0));
         assert_eq!(lim.wake_delay(cfg, &rd(80, false, 0), false), Some(HELD_CHECK_SECS));
         // A sleep after which psm had charging on again: keep checking.
