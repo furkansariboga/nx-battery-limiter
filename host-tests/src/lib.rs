@@ -620,9 +620,10 @@ mod tests {
         assert_eq!(wake_delay_secs(C80, 79, false, None, false, false), Some(HELD_CHECK_SECS));
         assert_eq!(wake_delay_secs(C80, 80, false, plugged, false, true), None);
         assert_eq!(wake_delay_secs(C80, 80, false, Some(false), false, false), Some(BATTERY_CHECK_SECS));
-        // On battery: a slow check for a charger connected in sleep.
+        // On battery: a slow check for a charger connected in sleep while
+        // charging is kept off; the usual delay while it's on (low battery).
         // No alarm: calibrating, limiter off, 100%, feature off.
-        assert_eq!(wake_delay_secs(C80, 70, true, Some(false), false, false), Some(BATTERY_CHECK_SECS));
+        assert_eq!(wake_delay_secs(C80, 70, true, Some(false), false, false), Some(9 * FAST_SECS_PER_POINT));
         assert_eq!(wake_delay_secs(C80, 70, true, plugged, true, false), None);
         assert_eq!(wake_delay_secs(Config { enabled: false, ..C80 }, 70, true, plugged, false, false), None);
         assert_eq!(wake_delay_secs(Config { limit: 100, ..C80 }, 70, true, plugged, false, false), None);
@@ -989,6 +990,15 @@ mod sleep_sim {
         assert_eq!(lim.step(cfg, rd(50, true, false)).set_charging, Some(false));
         lim.applied(false);
         assert_eq!(lim.wake_delay(cfg, &rd(50, false, false), false), Some(BATTERY_CHECK_SECS));
+        // Low battery: charging stays on, so a flat battery never has it off.
+        assert_eq!(lim.step(cfg, rd(BATTERY_KEEP_OFF_MIN_PCT, false, false)).set_charging, None);
+        assert_eq!(lim.step(cfg, rd(BATTERY_KEEP_OFF_MIN_PCT - 1, false, false)).set_charging, Some(true));
+        lim.applied(true);
+        let low = rd(BATTERY_KEEP_OFF_MIN_PCT - 1, true, false);
+        assert_eq!(lim.step(cfg, low).set_charging, None);
+        assert_eq!(lim.wake_delay(cfg, &low, true), Some(MAX_WAKE_SECS));
+        assert_eq!(lim.step(cfg, rd(50, true, false)).set_charging, Some(false));
+        lim.applied(false);
         // Back on the charger below the band: on again.
         assert_eq!(lim.step(cfg, rd(50, false, true)).set_charging, Some(true));
         lim.applied(true);

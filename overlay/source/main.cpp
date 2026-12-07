@@ -164,11 +164,12 @@ void loadState() {
 
 // Charging is off where the limiter would keep it off: running, enabled,
 // no calibration, and the battery at the limit or inside the 2-point band
-// below it (the sysmodule's HYSTERESIS), or on battery with "Limit during
-// sleep" on. Otherwise something else paused it.
+// below it (the sysmodule's HYSTERESIS), or on battery at 15% or more with
+// "Limit during sleep" on. Otherwise something else paused it.
 bool pausedByLimiter() {
     if (!g_sysRunning || !g_enabled || g_limit >= kMaxLimit || g_calibPending) return false;
-    if (g_limitInSleep && g_chargerOk && !g_charger) return true;
+    // The sysmodule's BATTERY_KEEP_OFF_MIN_PCT: kept off on battery from 15%.
+    if (g_limitInSleep && g_chargerOk && !g_charger) return g_batteryOk && g_battery >= 15;
     return g_batteryOk && (int)g_battery + 2 > g_limit;
 }
 

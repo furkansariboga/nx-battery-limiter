@@ -188,19 +188,12 @@ pub fn main() {
                 log_event!(cfg, "woke: {}% charging={} plugged={:?} after ~{} min unseen",
                     pct, r.enabled, r.plugged, unseen_polls / 12);
             }
-            #[cfg(feature = "log")]
-            let watch_before = lim.sleep;
             let st = lim.step(cfg, r);
-            #[cfg(feature = "log")]
-            {
-                if lim.sleep != watch_before && r.unseen_polls > 0 {
-                    if lim.sleep.reenabled == 0 {
-                        log_event!(cfg, "held check: charging stayed off in sleep, no more checks");
-                    } else {
-                        log_event!(cfg, "held check: charging came back on in sleep ({} of {})",
-                            lim.sleep.reenabled, logic::MAX_HELD_CHECKS);
-                    }
-                }
+            match st.held_check {
+                None => {}
+                Some(true) => log_event!(cfg, "held check: charging stayed off in sleep, no more checks"),
+                Some(false) => log_event!(cfg, "held check: charging came back on in sleep ({} of {})",
+                    lim.sleep.reenabled, logic::MAX_HELD_CHECKS),
             }
             dirty |= st.dirty;
             if st.system_reenabled {

@@ -179,6 +179,10 @@ pub const HELD_CHECK_SECS: u32 = 2 * FAST_SECS_PER_POINT;
 /// woken this often in sleep, so a charger connected while it sleeps starts
 /// charging within this time instead of never, and never unwatched.
 pub const BATTERY_CHECK_SECS: u32 = MAX_WAKE_SECS;
+/// ...but only down to this %. Below it charging stays on, so a battery that
+/// runs flat (or a console shut down nearly empty) is never left with
+/// charging off; the alarm then follows the usual charging delay instead.
+pub const BATTERY_KEEP_OFF_MIN_PCT: u32 = 15;
 /// Polls in a row without a usable reading (psm failing, or each one cut
 /// short by sleep) after which the safety alarm is dropped, so a console
 /// whose charger state we can no longer see isn't woken every 30 s forever.
@@ -205,10 +209,12 @@ pub fn wake_delay_secs(
     if !sleep_limited(cfg, calibrating) {
         return None;
     }
-    // On battery: check now and then for a charger connected in sleep. An
+    // On battery with charging off: check now and then for a charger
+    // connected in sleep. (With charging on, low battery, the usual delay
+    // below applies, as if a charger could be connected any moment.) An
     // unknown charger state (read failed) counts as plugged: a needless
     // wake-up is harmless, a missed one isn't.
-    if plugged == Some(false) {
+    if plugged == Some(false) && !charging {
         return Some(BATTERY_CHECK_SECS);
     }
     if !charging {
@@ -256,11 +262,15 @@ impl SleepWatch {
     /// Call once per reading, *before* any charging change is applied:
     /// `r.enabled` is what the system left it at. `last_pct` is the reading
     /// before this one.
-    pub fn observe(&mut self, cfg: Config, calibrating: bool, r: &Reading, last_pct: Option<u32>) {
+    /// Returns the result of a check: `Some(true)` if a sleep that began held
+    /// stayed held, `Some(false)` if charging came back on (or the battery rose).
+    pub fn observe(&mut self, cfg: Config, calibrating: bool, r: &Reading, last_pct: Option<u32>) -> Option<bool> {
+        let mut checked = None;
         let held_now = sleep_limited(cfg, calibrating) && r.plugged != Some(false) && !r.enabled;
         if self.was_held && r.unseen_polls > 0 && sleep_limited(cfg, calibrating) && r.plugged != Some(false) {
             // A sleep that began held, still on the charger: did it stay held?
             let rose = last_pct.is_some_and(|l| r.pct > l);
+            checked = Some(held_now && !rose);
             if held_now && !rose {
                 self.held_quiet = true;
                 self.reenabled = 0;
@@ -276,6 +286,7 @@ impl SleepWatch {
             self.reenabled = 0;
         }
         self.was_held = held_now;
+        checked
     }
 
     /// After this poll's charging change, with psm's state now.
@@ -630,6 +641,8 @@ pub struct Step {
     pub calib_event: CalibEvent,
     /// psm turned charging back on by itself while we had it off.
     pub system_reenabled: bool,
+    /// A held-at-limit sleep check happened (see `SleepWatch::observe`).
+    pub held_check: Option<bool>,
 }
 
 impl Limiter {
@@ -651,10 +664,14 @@ impl Limiter {
         }
 
         let (dirty, calib_event) = self.calib.tick(cfg, self.last_pct, r);
-        self.sleep.observe(cfg, self.calib.pending, &r, self.last_pct);
+        let held_check = self.sleep.observe(cfg, self.calib.pending, &r, self.last_pct);
         self.last_pct = Some(r.pct);
 
-        let want = if cfg.enabled && r.plugged == Some(false) && sleep_limited(cfg, self.calib.pending) {
+        let want = if cfg.enabled
+            && r.plugged == Some(false)
+            && r.pct >= BATTERY_KEEP_OFF_MIN_PCT
+            && sleep_limited(cfg, self.calib.pending)
+        {
             // On battery, keep charging off: a charger connected while the
             // console sleeps then can't charge it unwatched. The next poll
             // on the charger (awake, or woken by BATTERY_CHECK_SECS) turns
@@ -667,7 +684,7 @@ impl Limiter {
             r.enabled
         };
         let set_charging = if want != r.enabled { Some(want) } else { None };
-        Step { set_charging, dirty, calib_event, system_reenabled }
+        Step { set_charging, dirty, calib_event, system_reenabled, held_check }
     }
 
     /// Report the result of a `set_charging` call.
