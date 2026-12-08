@@ -14,6 +14,11 @@
 //! if a Disable fails we close the alarm object instead (closing it removes
 //! the alarm) and open a fresh one next time.
 //!
+//! `time:al` doesn't exist before 9.0.0, and Atmosphère's sm doesn't fail a
+//! request for a service that isn't registered: it holds it until the
+//! service appears, so on older firmware the first `arm` would never return.
+//! That's fine only because the project requires 11.0.0 (see README).
+//!
 //! The idea of using wake alarms for a charge limiter comes from ChargeCap
 //! (MIT, github.com/aoihera/ChargeCap); this is an independent implementation.
 
@@ -54,20 +59,28 @@ impl service::IService for TimeAlarmService {
     }
 }
 
-/// Our one wake-up alarm. `None` until first needed, and after a failure.
+/// One wake-up alarm (the sysmodule keeps two: main and backup).
 pub struct WakeAlarm {
     alarm: Option<SteadyClockAlarm>,
     /// An Enable may have gone through since the last confirmed Disable.
     /// Set *before* calling Enable, so a lost reply can't hide an armed alarm.
     maybe_armed: bool,
-    /// Backs off opening `time:al` when it keeps failing (old firmware, no
-    /// access), so we don't ask sm for it every poll forever.
+    /// Backs off opening `time:al` when it keeps failing (no access, out of
+    /// sessions), so we don't ask sm for it every poll forever.
     open_retry: SaveRetry,
+    /// `open_retry` was already asked this poll, with this answer. A poll can
+    /// `arm` twice (fence and decide), and the back-off counts polls.
+    open_asked: Option<bool>,
 }
 
 impl WakeAlarm {
     pub const fn new() -> Self {
-        WakeAlarm { alarm: None, maybe_armed: false, open_retry: SaveRetry::new() }
+        WakeAlarm { alarm: None, maybe_armed: false, open_retry: SaveRetry::new(), open_asked: None }
+    }
+
+    /// Call at the start of every poll.
+    pub fn begin_poll(&mut self) {
+        self.open_asked = None;
     }
 
     /// Make sure we have an alarm object. The `time:al` session is only needed
@@ -76,7 +89,8 @@ impl WakeAlarm {
         if self.alarm.is_some() {
             return true;
         }
-        if !self.open_retry.ready() {
+        let may_open = *self.open_asked.get_or_insert_with(|| self.open_retry.ready());
+        if !may_open {
             return false;
         }
         let created = service::new_service_object::<TimeAlarmService>()
@@ -91,6 +105,7 @@ impl WakeAlarm {
             }
             Err(_) => {
                 self.open_retry.done(false);
+                self.open_asked = Some(false);
                 false
             }
         }

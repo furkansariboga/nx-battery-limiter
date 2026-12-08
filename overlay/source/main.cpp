@@ -164,10 +164,13 @@ void loadState() {
 
 // Charging is off where the limiter would keep it off: running, enabled,
 // no calibration, and the battery at the limit or inside the 2-point band
-// below it (the sysmodule's HYSTERESIS). Otherwise something else paused it.
+// below it (the sysmodule's HYSTERESIS), or on battery at 15% or more with
+// "Limit during sleep" on. Otherwise something else paused it.
 bool pausedByLimiter() {
-    return g_sysRunning && g_enabled && g_limit < kMaxLimit && !g_calibPending &&
-           g_batteryOk && (int)g_battery + 2 > g_limit;
+    if (!g_sysRunning || !g_enabled || g_limit >= kMaxLimit || g_calibPending) return false;
+    // The sysmodule's BATTERY_KEEP_OFF_MIN_PCT: kept off on battery from 15%.
+    if (g_limitInSleep && g_chargerOk && !g_charger) return g_batteryOk && g_battery >= 15;
+    return g_batteryOk && (int)g_battery + 2 > g_limit;
 }
 
 bool touchFile(const char *path) {
@@ -288,8 +291,8 @@ public:
         });
         list->addItem(sleepToggle);
         list->addItem(new tsl::elm::CustomDrawer([](tsl::gfx::Renderer *r, s32 x, s32 y, s32 w, s32 h) {
-            r->drawString("Briefly wakes the console (screen off) while", false, x + 20, y + 22, 15, tsl::offTextColor);
-            r->drawString("it charges in sleep, to stop at the limit.", false, x + 20, y + 42, 15, tsl::offTextColor);
+            r->drawString("Briefly wakes the console while it sleeps", false, x + 20, y + 22, 15, tsl::offTextColor);
+            r->drawString("on the charger, to stop at the limit.", false, x + 20, y + 42, 15, tsl::offTextColor);
         }), 52);
 
         list->addItem(new tsl::elm::CategoryHeader("Battery calibration"));

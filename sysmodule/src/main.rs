@@ -98,6 +98,9 @@ pub fn main() {
     let mut last_read_tick = nx::arm::get_system_tick();
     let mut skipped_last_poll = false;
     let mut wake = alarm::WakeAlarm::new();
+    // Goes off BACKUP_AFTER_SECS after `wake`, in case `wake` woke the
+    // console for too short a time to get a poll in.
+    let mut backup = alarm::WakeAlarm::new();
     let mut plan = WakePlanner::new();
     // The last attempt to set the alarm failed (logged only when this changes).
     let mut wake_failing = false;
@@ -112,9 +115,11 @@ pub fn main() {
         // before this poll finishes, it wakes again shortly instead of
         // charging on unwatched. Replaced by the real delay (or cancelled)
         // further down.
-        match plan.fence(cfg) {
+        wake.begin_poll();
+        backup.begin_poll();
+        match plan.fence(cfg, lim.calib.pending) {
             AlarmOp::Arm(secs) => {
-                let ok = wake.arm(secs);
+                let ok = wake.arm(secs) & backup.arm(secs + logic::BACKUP_AFTER_SECS);
                 plan.fence_result(ok);
                 if ok == wake_failing {
                     wake_failing = !ok;
@@ -122,8 +127,10 @@ pub fn main() {
                 }
             }
             AlarmOp::Cancel => {
-                log_event!(cfg, "wake alarm: off, no battery reading for {} polls", logic::MAX_FENCES_WITHOUT_READING);
+                log_event!(cfg, "wake alarm: off (settings changed, or no battery reading for {} polls)",
+                    logic::MAX_FENCES_WITHOUT_READING);
                 wake.cancel();
+                backup.cancel();
             }
             AlarmOp::Keep => {}
         }
@@ -182,6 +189,12 @@ pub fn main() {
                     pct, r.enabled, r.plugged, unseen_polls / 12);
             }
             let st = lim.step(cfg, r);
+            match st.held_check {
+                None => {}
+                Some(true) => log_event!(cfg, "held check: charging stayed off in sleep, no more checks"),
+                Some(false) => log_event!(cfg, "held check: charging came back on in sleep ({} of {})",
+                    lim.sleep.reenabled, logic::MAX_HELD_CHECKS),
+            }
             dirty |= st.dirty;
             if st.system_reenabled {
                 log_event!(cfg, "system turned charging back on at {}%", pct);
@@ -212,22 +225,28 @@ pub fn main() {
             }
 
             // Keep a wake-up alarm set while charging below the limit, so
-            // sleep can't carry the battery past it. The fence above already
-            // set the shortest delay, so only a longer one needs another call.
-            let delay = logic::wake_delay_secs(cfg, pct, charging, r.plugged, lim.calib.pending);
+            // sleep can't carry the battery past it, and a check alarm while
+            // held at the limit. The fence above already set the shortest
+            // delay, so only a longer one needs another call. The backup
+            // alarm follows every poll.
+            let delay = lim.wake_delay(cfg, &r, charging);
             if delay.is_some() != plan.wanted {
-                log_event!(cfg, "wake alarm: {} at {}%", if delay.is_some() { "on" } else { "off" }, pct);
+                log_event!(cfg, "wake alarm: {} at {}% charging={}",
+                    if delay.is_some() { "on" } else { "off" }, pct, charging);
             }
-            match plan.decide(delay) {
-                AlarmOp::Arm(secs) => {
-                    let ok = wake.arm(secs);
-                    if ok == wake_failing {
-                        wake_failing = !ok;
-                        log_event!(cfg, "wake alarm: {}", if ok { "working again" } else { "could not set" });
-                    }
+            let main_op = plan.decide(delay);
+            let backup_op = plan.backup(delay);
+            let mut ok = true;
+            for (alarm, op) in [(&mut wake, main_op), (&mut backup, backup_op)] {
+                match op {
+                    AlarmOp::Arm(secs) => ok &= alarm.arm(secs),
+                    AlarmOp::Cancel => alarm.cancel(),
+                    AlarmOp::Keep => {}
                 }
-                AlarmOp::Cancel => wake.cancel(),
-                AlarmOp::Keep => {}
+            }
+            if ok == wake_failing {
+                wake_failing = !ok;
+                log_event!(cfg, "wake alarm: {}", if ok { "working again" } else { "could not set" });
             }
         }
 
