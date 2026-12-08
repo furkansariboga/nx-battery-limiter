@@ -9,6 +9,7 @@
 //! enabled=1
 //! limit=80
 //! ```
+//! plus the optional keys `calibrate_every`, `log` and `limit_in_sleep`.
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Config {
@@ -19,10 +20,14 @@ pub struct Config {
     pub calibrate_every: u8,
     /// Write an event log to the SD card. Only honoured by `--features log` builds.
     pub log: bool,
+    /// Wake the console from sleep now and then while it charges below the
+    /// limit, so charging can be stopped at the limit (see `wake_delay_secs`).
+    pub limit_in_sleep: bool,
 }
 
 impl Config {
-    pub const DEFAULT: Config = Config { enabled: true, limit: 80, calibrate_every: 10, log: false };
+    pub const DEFAULT: Config =
+        Config { enabled: true, limit: 80, calibrate_every: 10, log: false, limit_in_sleep: true };
 }
 
 /// Re-enable charging once we have dropped this many points below the limit.
@@ -89,6 +94,7 @@ pub fn parse(text: &str) -> Option<Config> {
     let mut limit = None;
     let mut calibrate_every = Config::DEFAULT.calibrate_every;
     let mut log = false;
+    let mut limit_in_sleep = Config::DEFAULT.limit_in_sleep;
     let mut in_section = false;
     for line in text.lines() {
         let line = trim_ws(line);
@@ -119,6 +125,12 @@ pub fn parse(text: &str) -> Option<Config> {
                 // Optional (added with calibration); a bad value is ignored
                 // rather than rejecting the whole file.
                 "log" => log = v == "1",
+                // Optional (added with sleep support); a bad value is ignored.
+                "limit_in_sleep" => match v {
+                    "0" => limit_in_sleep = false,
+                    "1" => limit_in_sleep = true,
+                    _ => {}
+                },
                 "calibrate_every" => {
                     if let Ok(n) = v.parse::<u32>() {
                         calibrate_every = snap_calibrate_every(n);
@@ -128,7 +140,243 @@ pub fn parse(text: &str) -> Option<Config> {
             }
         }
     }
-    Some(Config { enabled: enabled?, limit: limit?, calibrate_every, log })
+    Some(Config { enabled: enabled?, limit: limit?, calibrate_every, log, limit_in_sleep })
+}
+
+// ---------------------------------------------------------------------------
+// Limit during sleep
+//
+// The sysmodule can't run while the console sleeps, but the time service can
+// wake it with a wake-up alarm. While it charges below the limit we keep an
+// alarm set, timed so the console wakes before it could reach the limit; on
+// waking we stop charging if needed and set the next alarm. Every poll moves
+// the alarm forward, so it never goes off while the console is awake.
+// ---------------------------------------------------------------------------
+
+/// The fastest the battery could plausibly charge, in seconds per point. Real
+/// charging near the usual limits is around 1 to 2 minutes per point, so this
+/// errs towards waking too early, never too late.
+pub const FAST_SECS_PER_POINT: u32 = 30;
+/// Shortest wake-up delay: one or two points from the limit, and the safety
+/// alarm set at the start of every poll (see `WAKE_FENCE_SECS`).
+pub const MIN_WAKE_SECS: u32 = 30;
+/// Longest wake-up delay, however far from the limit.
+pub const MAX_WAKE_SECS: u32 = 30 * 60;
+/// Set before each poll's battery reads while an alarm is wanted, so if the
+/// console falls back asleep before the poll finishes, it wakes again soon.
+pub const WAKE_FENCE_SECS: u32 = MIN_WAKE_SECS;
+/// A second (backup) alarm goes off this long after the main one, so a
+/// wake-up too short for the sysmodule to get a poll in isn't the end of it:
+/// the alarm that fired is used up, and the fence is only set once a poll
+/// starts.
+pub const BACKUP_AFTER_SECS: u32 = MIN_WAKE_SECS;
+/// Held at the limit on the charger (charging off): wake once this long into
+/// sleep to check that the system didn't turn charging back on as it went to
+/// sleep. If it did, keep checking at every sleep; if it didn't, stop
+/// (see `SleepWatch`). Two points at the fastest rate, at most.
+pub const HELD_CHECK_SECS: u32 = 2 * FAST_SECS_PER_POINT;
+/// On battery, charging is kept off (see `Limiter::step`) and the console is
+/// woken this often in sleep, so a charger connected while it sleeps starts
+/// charging within this time instead of never, and never unwatched.
+pub const BATTERY_CHECK_SECS: u32 = MAX_WAKE_SECS;
+/// ...but only down to this %. Below it charging stays on, so a battery that
+/// runs flat (or a console shut down nearly empty) is never left with
+/// charging off; the alarm then follows the usual charging delay instead.
+pub const BATTERY_KEEP_OFF_MIN_PCT: u32 = 15;
+/// Polls in a row without a usable reading (psm failing, or each one cut
+/// short by sleep) after which the safety alarm is dropped, so a console
+/// whose charger state we can no longer see isn't woken every 30 s forever.
+pub const MAX_FENCES_WITHOUT_READING: u8 = 12;
+
+/// Is the limiter in charge of sleep at all? (Not: limiter off, no limit,
+/// the feature switched off, or a calibration that wants 100% anyway.)
+pub fn sleep_limited(cfg: Config, calibrating: bool) -> bool {
+    cfg.enabled && cfg.limit < 100 && cfg.limit_in_sleep && !calibrating
+}
+
+/// How long the console may sleep before it must be woken to check the
+/// battery, or `None` if it needn't be woken at all. `charging` is psm's
+/// charging-enabled state *after* this poll's change (if any) was applied.
+/// `held_quiet`: see `SleepWatch`.
+pub fn wake_delay_secs(
+    cfg: Config,
+    pct: u32,
+    charging: bool,
+    plugged: Option<bool>,
+    calibrating: bool,
+    held_quiet: bool,
+) -> Option<u32> {
+    if !sleep_limited(cfg, calibrating) {
+        return None;
+    }
+    // On battery with charging off: check now and then for a charger
+    // connected in sleep. (With charging on, low battery, the usual delay
+    // below applies, as if a charger could be connected any moment.) An
+    // unknown charger state (read failed) counts as plugged: a needless
+    // wake-up is harmless, a missed one isn't.
+    if plugged == Some(false) && !charging {
+        return Some(BATTERY_CHECK_SECS);
+    }
+    if !charging {
+        // Held at the limit: one check after falling asleep, unless an
+        // earlier sleep showed charging stays off.
+        return if held_quiet { None } else { Some(HELD_CHECK_SECS) };
+    }
+    let limit = cfg.limit as u32;
+    // At or above the limit with charging still on (turning it off failed):
+    // check again soon. Otherwise wake one point early, or right away when
+    // that close already.
+    let points_early = limit.saturating_sub(pct).saturating_sub(1);
+    Some(points_early.saturating_mul(FAST_SECS_PER_POINT).clamp(MIN_WAKE_SECS, MAX_WAKE_SECS))
+}
+
+/// Checks in a row that found charging turned back on during a sleep that
+/// began held at the limit, after which the checks stop (`SleepWatch`).
+/// If the system turns charging on every time the console goes to sleep,
+/// turning it off again can't hold the limit in sleep, and waking the console
+/// every minute all night would only slow the climb.
+pub const MAX_HELD_CHECKS: u8 = 5;
+
+/// Decides whether the console needs a check alarm while it's held at the
+/// limit (on the charger, charging off). After each sleep that began held,
+/// the first reading shows whether charging stayed off and the battery
+/// didn't rise. If so, `held_quiet` is set and no more checks are needed.
+/// If not, keep checking, but only up to `MAX_HELD_CHECKS` times in a row.
+/// Leaving the held state outside of a sleep (unplugged, charging turned on
+/// by the limiter, settings changed) starts over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SleepWatch {
+    /// Held at the limit after the last poll.
+    was_held: bool,
+    /// Sleep while held needs no check alarm.
+    pub held_quiet: bool,
+    /// Sleeps in a row that began held and didn't stay held.
+    pub reenabled: u8,
+}
+
+impl SleepWatch {
+    pub const fn new() -> Self {
+        SleepWatch { was_held: false, held_quiet: false, reenabled: 0 }
+    }
+
+    /// Call once per reading, *before* any charging change is applied:
+    /// `r.enabled` is what the system left it at. `last_pct` is the reading
+    /// before this one.
+    /// Returns the result of a check: `Some(true)` if a sleep that began held
+    /// stayed held, `Some(false)` if charging came back on (or the battery rose).
+    pub fn observe(&mut self, cfg: Config, calibrating: bool, r: &Reading, last_pct: Option<u32>) -> Option<bool> {
+        let mut checked = None;
+        let held_now = sleep_limited(cfg, calibrating) && r.plugged != Some(false) && !r.enabled;
+        if self.was_held && r.unseen_polls > 0 && sleep_limited(cfg, calibrating) && r.plugged != Some(false) {
+            // A sleep that began held, still on the charger: did it stay held?
+            let rose = last_pct.is_some_and(|l| r.pct > l);
+            checked = Some(held_now && !rose);
+            if held_now && !rose {
+                self.held_quiet = true;
+                self.reenabled = 0;
+            } else {
+                self.reenabled = self.reenabled.saturating_add(1);
+                self.held_quiet = self.reenabled >= MAX_HELD_CHECKS;
+            }
+        } else if !held_now {
+            // Not held (any more) outside of a check: unplugged, charging
+            // turned on by us or by psm while awake, settings changed. What
+            // was learned no longer applies.
+            self.held_quiet = false;
+            self.reenabled = 0;
+        }
+        self.was_held = held_now;
+        checked
+    }
+
+    /// After this poll's charging change, with psm's state now.
+    pub fn applied(&mut self, cfg: Config, calibrating: bool, plugged: Option<bool>, charging: bool) {
+        self.was_held = sleep_limited(cfg, calibrating) && plugged != Some(false) && !charging;
+    }
+}
+
+/// What to do with the wake-up alarm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlarmOp {
+    /// Set it to go off this many seconds from now (replacing any earlier time).
+    Arm(u32),
+    /// Make sure it's off.
+    Cancel,
+    /// Leave it as it is.
+    Keep,
+}
+
+/// The per-poll alarm plan, free of I/O so it can be tested on a PC.
+///
+/// Each poll first calls `fence` (before touching the SD card or psm) and
+/// then, once it has a reading and has applied any charging change, `decide`.
+/// A poll without a usable reading skips `decide`, so the fence stays set.
+/// `backup` gives the time for the second alarm after `decide`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WakePlanner {
+    /// The last completed poll wanted an alarm set.
+    pub wanted: bool,
+    /// This poll's fence was set successfully.
+    fenced: bool,
+    /// Fences since the last `decide`.
+    undecided: u8,
+}
+
+impl WakePlanner {
+    pub const fn new() -> Self {
+        WakePlanner { wanted: false, fenced: false, undecided: 0 }
+    }
+
+    /// Start of a poll: re-arm the short safety alarm if one is wanted, the
+    /// main alarm to `Arm(secs)` and the backup to `secs + BACKUP_AFTER_SECS`
+    /// (a fence that went off with no poll must have a backup behind it too).
+    /// `Cancel` is for both. Uses the config and calibration state from the
+    /// end of the last poll.
+    pub fn fence(&mut self, cfg: Config, calibrating: bool) -> AlarmOp {
+        self.fenced = false;
+        if !self.wanted {
+            return AlarmOp::Keep;
+        }
+        self.undecided = self.undecided.saturating_add(1);
+        if self.undecided > MAX_FENCES_WITHOUT_READING || !sleep_limited(cfg, calibrating) {
+            // Nothing to go on for too long, or nothing to watch any more
+            // (settings changed): stop waking the console. The next usable
+            // reading decides afresh.
+            self.wanted = false;
+            return AlarmOp::Cancel;
+        }
+        AlarmOp::Arm(WAKE_FENCE_SECS)
+    }
+
+    /// Report whether the fence's `Arm` worked, for both alarms.
+    pub fn fence_result(&mut self, ok: bool) {
+        self.fenced = ok;
+    }
+
+    /// After a reading: `delay` is `wake_delay_secs` for this poll. The
+    /// result is for the main alarm; see `backup` for the other one.
+    pub fn decide(&mut self, delay: Option<u32>) -> AlarmOp {
+        self.wanted = delay.is_some();
+        self.undecided = 0;
+        match delay {
+            // The fence already set exactly this.
+            Some(secs) if self.fenced && secs == WAKE_FENCE_SECS => AlarmOp::Keep,
+            Some(secs) => AlarmOp::Arm(secs),
+            None => AlarmOp::Cancel,
+        }
+    }
+
+    /// The backup alarm for this poll, after `decide`. It goes off
+    /// `BACKUP_AFTER_SECS` after the main one and moves with it every poll,
+    /// so it never goes off while the console is awake.
+    pub fn backup(&self, delay: Option<u32>) -> AlarmOp {
+        match delay {
+            // The fence set the backup for exactly this too.
+            Some(secs) if self.fenced && secs == WAKE_FENCE_SECS => AlarmOp::Keep,
+            Some(secs) => AlarmOp::Arm(secs.saturating_add(BACKUP_AFTER_SECS)),
+            None => AlarmOp::Cancel,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -380,6 +628,8 @@ pub struct Limiter {
     /// charging back exactly once.
     pub we_disabled: bool,
     pub started: bool,
+    /// Sleep while held at the limit (see `SleepWatch`).
+    pub sleep: SleepWatch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -391,6 +641,8 @@ pub struct Step {
     pub calib_event: CalibEvent,
     /// psm turned charging back on by itself while we had it off.
     pub system_reenabled: bool,
+    /// A held-at-limit sleep check happened (see `SleepWatch::observe`).
+    pub held_check: Option<bool>,
 }
 
 impl Limiter {
@@ -412,16 +664,27 @@ impl Limiter {
         }
 
         let (dirty, calib_event) = self.calib.tick(cfg, self.last_pct, r);
+        let held_check = self.sleep.observe(cfg, self.calib.pending, &r, self.last_pct);
         self.last_pct = Some(r.pct);
 
-        let want = if cfg.enabled || self.we_disabled {
+        let want = if cfg.enabled
+            && r.plugged == Some(false)
+            && r.pct >= BATTERY_KEEP_OFF_MIN_PCT
+            && sleep_limited(cfg, self.calib.pending)
+        {
+            // On battery, keep charging off: a charger connected while the
+            // console sleeps then can't charge it unwatched. The next poll
+            // on the charger (awake, or woken by BATTERY_CHECK_SECS) turns
+            // it on if the battery is below the limit.
+            false
+        } else if cfg.enabled || self.we_disabled {
             want_charging(cfg, r.pct, r.enabled, self.calib.pending)
         } else {
             // Limiter off and charging isn't ours: stay hands-off.
             r.enabled
         };
         let set_charging = if want != r.enabled { Some(want) } else { None };
-        Step { set_charging, dirty, calib_event, system_reenabled }
+        Step { set_charging, dirty, calib_event, system_reenabled, held_check }
     }
 
     /// Report the result of a `set_charging` call.
@@ -429,10 +692,19 @@ impl Limiter {
         self.we_disabled = !enabled;
         self.calib.was_charging = enabled;
     }
+
+    /// The wake-up delay for this poll (see `wake_delay_secs`), once any
+    /// charging change was applied: `charging` is psm's state now.
+    pub fn wake_delay(&mut self, cfg: Config, r: &Reading, charging: bool) -> Option<u32> {
+        let calibrating = self.calib.pending;
+        self.sleep.applied(cfg, calibrating, r.plugged, charging);
+        wake_delay_secs(cfg, r.pct, charging, r.plugged, calibrating, self.sleep.held_quiet)
+    }
 }
 
 /// Back-off for retrying a failed `state.ini` save, so a save that keeps
 /// failing (read-only file, full card) isn't retried every 5 s forever.
+/// Also used for opening the wake-up alarm service (see alarm.rs).
 /// Waits 1, 2, 4, 8, 16, 32, then 60 polls (5 min) between attempts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SaveRetry {
@@ -442,6 +714,10 @@ pub struct SaveRetry {
 
 impl SaveRetry {
     pub const MAX_WAIT_POLLS: u32 = 60;
+
+    pub const fn new() -> Self {
+        SaveRetry { wait: 0, backoff: 0 }
+    }
 
     /// Call once per poll while a save is pending: true means try now.
     pub fn ready(&mut self) -> bool {
@@ -456,7 +732,7 @@ impl SaveRetry {
     /// Report the result of a save attempt.
     pub fn done(&mut self, ok: bool) {
         if ok {
-            *self = SaveRetry::default();
+            *self = SaveRetry::new();
         } else {
             self.wait = self.backoff.max(1);
             self.backoff = (self.wait * 2).min(Self::MAX_WAIT_POLLS);

@@ -1,6 +1,6 @@
 # nx-battery-limiter
 
-A battery charge limiter for the Nintendo Switch running Atmosphère custom firmware. It stops charging the battery at a maximum you pick (20 to 100%), set from an Ultrahand overlay menu, and now and then charges to 100% so the battery gauge stays accurate.
+A battery charge limiter for the Nintendo Switch running Atmosphère custom firmware. It stops charging the battery at a maximum you pick (20 to 100%), set from an Ultrahand overlay menu, also while the console sleeps, and now and then charges to 100% so the battery gauge stays accurate.
 
 > **Unofficial homebrew.** This project is not affiliated with, endorsed, sponsored or approved by Nintendo. "Nintendo Switch" is a trademark of Nintendo, used here only to say which hardware this software runs on. The project contains no Nintendo code, keys, firmware or other copyrighted material, and it does nothing to bypass copy protection. It only runs on a console that already has Atmosphère installed.
 
@@ -76,6 +76,25 @@ Every 5 seconds the sysmodule reads the config file and the battery percentage f
 * The overlay's Charging row says "Paused by limiter" while the limiter is holding the battery at the limit, and just "Paused" when charging is off for another reason.
 * If the sysmodule starts and finds charging already off, it assumes it left it off itself, so turning the limiter off always gives charging back.
 
+## Limit during sleep
+
+A sysmodule can't run while the console sleeps, so on its own it couldn't stop charging then. With **Limit during sleep** on (the default), the sysmodule uses the system's wake-up alarm service (`time:al`) to wake the console briefly while it sleeps on the charger. Whether the screen stays off during these wake-ups hasn't been checked on hardware yet.
+
+* While the console is plugged in and charging below the limit, an alarm is kept set for the time the battery could need to come within 1 point of the limit, assuming a fast 30 seconds per point (real charging is slower, so it wakes early rather than late). It's at least 30 seconds and at most 30 minutes away.
+* A second, backup alarm is kept 30 seconds behind the first. If a wake-up is too short for the sysmodule to get a turn, the backup wakes the console again. At the very fastest charging rate this can cost one point over the limit; at real rates it doesn't.
+* Every 5 s poll while awake moves both alarms forward, so normally they never go off while you're using the console. (If a poll ever stalled for more than 30 s, one could, which does no harm.)
+* When an alarm wakes the console, the sysmodule reads the battery as usual: below the limit it sets the next alarm, at the limit it turns charging off, and the console goes back to sleep.
+* Each poll first sets a 30-second safety alarm (and its backup) before anything else, so if the console falls back asleep before the poll is done, it wakes again shortly instead of charging on unwatched.
+* **Held at the limit** (charging off, on the charger): the console is woken once, a minute into sleep, to check that the system didn't turn charging back on as it went to sleep. If charging stayed off, there are no more checks until something changes (unplugged, charging resumed, settings changed). If it was back on, the limiter turns it off and checks again at the next sleep, up to 5 times in a row. After that it stops checking, because then the system turns charging on at every sleep and the limit can't be held in sleep this way. The log build says which happened (`held check:` lines).
+* **On battery** (from 15% up), the limiter keeps charging switched off, and the console is woken every 30 minutes in sleep. So if you plug in or dock a console that is asleep, it doesn't charge unwatched: it starts charging at the next check (within 30 minutes) and is then limited as above. Below 15% charging is left on, so a battery that runs flat never has charging off, and the alarm instead follows the charging rule above, as if a charger could be connected any moment. Plugged in while awake, charging starts within 5 s. The overlay shows "Paused by limiter" on battery. If the system turns charging on by itself when a charger is connected, it could charge unwatched until that check; the log build's `system turned charging back on` lines show whether it does.
+* No alarm is set when there is nothing to stop: limiter off or at 100%, or during a calibration charge to 100%.
+* If the alarm service can't be used (for example no free session), the limiter works as before and tries again later, waiting longer each time.
+* If the battery can't be read for 12 polls in a row, the safety alarm is dropped, so the console isn't woken every 30 seconds with nothing to go on. The next good reading decides again.
+
+Turn **Limit during sleep** off in the overlay if you'd rather the console never wakes by itself. Charging is then left on while on battery, so it charges up to 100% if it sleeps on the charger below the limit, and the limit applies again within 5 s of waking.
+
+The idea of using wake-up alarms for this comes from [ChargeCap](https://github.com/aoihera/ChargeCap). This is an independent implementation in Rust, written from the public description of the `time:al` service on the [SwitchBrew wiki](https://switchbrew.org/wiki/Glue_services); it contains no ChargeCap code.
+
 ## Battery calibration (MacBook-style)
 
 The percentage you see is the fuel gauge's own reading. We never write to the gauge, we only read it. The gauge re-learns the battery's real capacity when it sees a complete charge, so a battery that always stops at 80% slowly loses accuracy. MacBooks deal with this by occasionally charging to 100%, and this does the same:
@@ -95,8 +114,8 @@ There are two builds. The normal SD zip contains the small one.
 
 | Build | Code + data + heap | + 16 KiB stack | `.nsp` |
 |---|---|---|---|
-| **Normal** (default) | 84 KiB | 100 KiB | 41 KiB |
-| **Log build** (`--features log`) | 128 KiB | 144 KiB | 63 KiB |
+| **Normal** (default) | 88 KiB | 104 KiB | 43 KiB |
+| **Log build** (`--features log`) | 132 KiB | 148 KiB | 66 KiB |
 
 The memory sizes are what the system maps for the process, in whole 4 KiB pages.
 
@@ -108,7 +127,7 @@ The overlay is 460 KiB on disk and only uses memory while the Ultrahand menu is 
 
 1. Unzip `charge-limiter-log-build.zip` over your install, which replaces only the sysmodule, then reboot.
 2. Turn on **Debug log to SD** in the overlay.
-3. Events (boot, setting changes, charging on/off with the battery %, calibration start/finish, failed saves) go to `sdmc:/config/nx-charge-limit/log.txt`, which is capped at 64 KiB.
+3. Events (boot, setting changes, charging on/off with the battery %, wake alarm on/off, calibration start/finish, failed saves) go to `sdmc:/config/nx-charge-limit/log.txt`, which is capped at 64 KiB.
 
 The switch only controls whether the log file is written. It can't make the sysmodule smaller, because code that's already loaded stays in memory. That's why the memory savings come from the normal build, which doesn't contain the logging code at all. In the normal build the switch does nothing. This log is a good way to check what happens to charging around sleep.
 
@@ -116,8 +135,10 @@ The switch only controls whether the log file is written. It can't make the sysm
 
 The basic limiting works on a Switch Lite and an OLED. The edge cases below haven't been checked one by one yet; reports are welcome.
 
-* **Sleep mode:** the sysmodule can't run while the console is asleep, so it can't stop charging then. If the console goes to sleep plugged in and charging (below the limit), it charges past the limit, up to 100%. If charging was already stopped at the limit, it should stay stopped unless the system turns charging back on when it goes to sleep. The limit is enforced again within 5 s of waking. Not yet verified.
-* **Powered off:** nothing runs while the console is off either, so the limit isn't enforced then. Whether a console that is off and plugged in charges to 100% is not yet verified. The limit applies again within seconds of booting.
+* **Sleep mode:** with **Limit during sleep** on, a console that sleeps on the charger is woken briefly to stop at the limit (see [Limit during sleep](#limit-during-sleep)). This hasn't been checked on hardware yet: the log build's `wake alarm: on`, `woke:` and `held check:` lines show whether the console really wakes and the limit holds. It relies on the sysmodule getting to run during at least one of two wake-ups in a row (main alarm and backup). A console plugged in while asleep starts charging at the next 30-minute check.
+* **Update both parts together.** An older sysmodule ignores the overlay's **Limit during sleep** switch, and an older overlay drops the setting (the sysmodule then uses the default, on).
+* **Firmware below 9.0.0** (not supported anyway; the minimum is 11.0.0): the wake-up alarm service doesn't exist there, and Atmosphère's service manager holds a request for a missing service instead of failing it, so the sysmodule would stop working the first time it charged below the limit. Turning **Limit during sleep** off avoids it.
+* **Powered off:** nothing runs while the console is off either, so the limit isn't enforced then. Whether a console that is off and plugged in charges to 100% is not yet verified, nor whether one shut down on battery (where the limiter keeps charging off from 15% up) charges when plugged in while off. If it doesn't, turning it on starts charging within seconds. The limit applies again within seconds of booting.
 * **If the sysmodule stops without a panic** (force-closed or a hard crash), charging stays off until you open the overlay, which turns it back on, or reboot. Re-plugging the charger may also bring it back, but that isn't verified. Turn the limiter off before you remove the sysmodule.
 * **Sleep detection** relies on the system tick counting while the console sleeps. It should, but if the log build never shows `woke:` lines after sleep, it doesn't, and time asleep won't count toward the 20 minutes or the cycle counter.
 * **Why the UI isn't Rust:** Ultrahand overlays are built with libultrahand/libtesla, which are C++ and have no Rust bindings. So the overlay is a thin C++ layer that only reads and writes the config file. All of the limiting logic is in Rust.
@@ -152,4 +173,6 @@ Why GPLv2-or-later and not GPLv3 only: the overlay links libultrahand, whose `li
 
 ## Credits
 
-Thanks to ppkantorski for Ultrahand and libultrahand, WerWolv for libtesla, the aarch64-switch-rs authors for the `nx` crate, the Atmosphère and devkitPro teams, and the SwitchBrew wiki for documenting the `psm` service.
+Thanks to ppkantorski for Ultrahand and libultrahand, WerWolv for libtesla, the aarch64-switch-rs authors for the `nx` crate, the Atmosphère and devkitPro teams, and the SwitchBrew wiki for documenting the `psm` and `time:al` services.
+
+Thank you to aoihera and the ChargeCap contributors: [ChargeCap](https://github.com/aoihera/ChargeCap) (MIT) showed that wake-up alarms can enforce a charge limit during sleep, which inspired **Limit during sleep**. No ChargeCap code is included here; our version was written separately in Rust.

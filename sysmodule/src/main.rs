@@ -20,6 +20,7 @@ use nx::service;
 use nx::svc;
 use nx::util;
 
+mod alarm;
 mod config;
 mod logic;
 #[cfg(feature = "log")]
@@ -40,7 +41,7 @@ macro_rules! log_event {
     }};
 }
 
-use logic::{CalibEvent, Config, Limiter, Reading, SaveRetry};
+use logic::{AlarmOp, CalibEvent, Config, Limiter, Reading, SaveRetry, WakePlanner};
 use psm::{IChargeControlClient, PsmCharge};
 
 rrt0_define_module_name!("charge-limiter");
@@ -96,17 +97,50 @@ pub fn main() {
     let mut save_retry = SaveRetry::default();
     let mut last_read_tick = nx::arm::get_system_tick();
     let mut skipped_last_poll = false;
+    let mut wake = alarm::WakeAlarm::new();
+    // Goes off BACKUP_AFTER_SECS after `wake`, in case `wake` woke the
+    // console for too short a time to get a poll in.
+    let mut backup = alarm::WakeAlarm::new();
+    let mut plan = WakePlanner::new();
+    // The last attempt to set the alarm failed (logged only when this changes).
+    let mut wake_failing = false;
 
-    log_event!(cfg, "boot: enabled={} limit={} every={} points={} pending={} manual={} plug-ins={}",
-        cfg.enabled, cfg.limit, cfg.calibrate_every, lim.calib.charged_points, lim.calib.pending,
+    log_event!(cfg, "boot: enabled={} limit={} sleep={} every={} points={} pending={} manual={} plug-ins={}",
+        cfg.enabled, cfg.limit, cfg.limit_in_sleep, cfg.calibrate_every, lim.calib.charged_points, lim.calib.pending,
         lim.calib.manual, lim.calib.sessions);
 
     loop {
+        // Safety alarm first thing in every poll, before the SD card and
+        // psm: if the console only woke for our alarm and goes back to sleep
+        // before this poll finishes, it wakes again shortly instead of
+        // charging on unwatched. Replaced by the real delay (or cancelled)
+        // further down.
+        wake.begin_poll();
+        backup.begin_poll();
+        match plan.fence(cfg, lim.calib.pending) {
+            AlarmOp::Arm(secs) => {
+                let ok = wake.arm(secs) & backup.arm(secs + logic::BACKUP_AFTER_SECS);
+                plan.fence_result(ok);
+                if ok == wake_failing {
+                    wake_failing = !ok;
+                    log_event!(cfg, "wake alarm: {}", if ok { "working again" } else { "could not set" });
+                }
+            }
+            AlarmOp::Cancel => {
+                log_event!(cfg, "wake alarm: off (settings changed, or no battery reading for {} polls)",
+                    logic::MAX_FENCES_WITHOUT_READING);
+                wake.cancel();
+                backup.cancel();
+            }
+            AlarmOp::Keep => {}
+        }
+
         // Keep the last good config if the file is briefly missing (the
         // overlay swaps it via rename) or malformed.
         if let Some(c) = config::load(&mut buf) {
             if c != cfg {
-                log_event!(c, "config: enabled={} limit={} every={}", c.enabled, c.limit, c.calibrate_every);
+                log_event!(c, "config: enabled={} limit={} every={} sleep={}",
+                    c.enabled, c.limit, c.calibrate_every, c.limit_in_sleep);
             }
             cfg = c;
         }
@@ -155,6 +189,12 @@ pub fn main() {
                     pct, r.enabled, r.plugged, unseen_polls / 12);
             }
             let st = lim.step(cfg, r);
+            match st.held_check {
+                None => {}
+                Some(true) => log_event!(cfg, "held check: charging stayed off in sleep, no more checks"),
+                Some(false) => log_event!(cfg, "held check: charging came back on in sleep ({} of {})",
+                    lim.sleep.reenabled, logic::MAX_HELD_CHECKS),
+            }
             dirty |= st.dirty;
             if st.system_reenabled {
                 log_event!(cfg, "system turned charging back on at {}%", pct);
@@ -169,6 +209,7 @@ pub fn main() {
 
             // Re-asserted every poll: psm can turn charging back on by itself
             // (wake from sleep, charger re-plug), so we never trust a cache.
+            let mut charging = r.enabled;
             if let Some(want) = st.set_charging {
                 let res = if want {
                     psm.enable_battery_charging()
@@ -179,7 +220,33 @@ pub fn main() {
                     if want { "on" } else { "off" }, pct, r.plugged, res.is_ok());
                 if res.is_ok() {
                     lim.applied(want);
+                    charging = want;
                 }
+            }
+
+            // Keep a wake-up alarm set while charging below the limit, so
+            // sleep can't carry the battery past it, and a check alarm while
+            // held at the limit. The fence above already set the shortest
+            // delay, so only a longer one needs another call. The backup
+            // alarm follows every poll.
+            let delay = lim.wake_delay(cfg, &r, charging);
+            if delay.is_some() != plan.wanted {
+                log_event!(cfg, "wake alarm: {} at {}% charging={}",
+                    if delay.is_some() { "on" } else { "off" }, pct, charging);
+            }
+            let main_op = plan.decide(delay);
+            let backup_op = plan.backup(delay);
+            let mut ok = true;
+            for (alarm, op) in [(&mut wake, main_op), (&mut backup, backup_op)] {
+                match op {
+                    AlarmOp::Arm(secs) => ok &= alarm.arm(secs),
+                    AlarmOp::Cancel => alarm.cancel(),
+                    AlarmOp::Keep => {}
+                }
+            }
+            if ok == wake_failing {
+                wake_failing = !ok;
+                log_event!(cfg, "wake alarm: {}", if ok { "working again" } else { "could not set" });
             }
         }
 
