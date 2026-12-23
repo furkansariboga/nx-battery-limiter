@@ -191,7 +191,9 @@ pub const BATTERY_KEEP_OFF_MIN_PCT: u32 = 15;
 /// Polls in a row without a usable reading (psm failing, or each one cut
 /// short by sleep) after which the safety alarm is dropped, so a console
 /// whose charger state we can no longer see isn't woken every 30 s forever.
-pub const MAX_FENCES_WITHOUT_READING: u8 = 12;
+/// Each such poll is repeated once right away and both count, so this is 12
+/// pairs.
+pub const MAX_FENCES_WITHOUT_READING: u8 = 24;
 
 /// Is the limiter in charge of sleep at all? (Not: limiter off, no limit,
 /// the feature switched off, or a calibration that wants 100% anyway.)
@@ -317,9 +319,10 @@ pub enum AlarmOp {
 /// then, once it has a reading and has applied any charging change, `decide`.
 /// A poll without a usable reading skips `decide`, so the fence stays set.
 /// `backup` gives the time for the second alarm after `decide`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WakePlanner {
-    /// The last completed poll wanted an alarm set.
+    /// The last completed poll wanted an alarm set. True at startup, so the
+    /// console is watched even if the first readings fail.
     pub wanted: bool,
     /// This poll's fence was set successfully.
     fenced: bool,
@@ -329,7 +332,7 @@ pub struct WakePlanner {
 
 impl WakePlanner {
     pub const fn new() -> Self {
-        WakePlanner { wanted: false, fenced: false, undecided: 0 }
+        WakePlanner { wanted: true, fenced: false, undecided: 0 }
     }
 
     /// Start of a poll: re-arm the short safety alarm if one is wanted, the
@@ -635,6 +638,11 @@ pub struct Limiter {
     pub started: bool,
     /// Sleep while held at the limit (see `SleepWatch`).
     pub sleep: SleepWatch,
+    /// The limit at the last reading.
+    last_limit: Option<u8>,
+    /// The limit was raised while charging was off: charge up to the new one
+    /// even from inside the hysteresis band.
+    raised: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -672,6 +680,13 @@ impl Limiter {
         let held_check = self.sleep.observe(cfg, self.calib.pending, &r, self.last_pct);
         self.last_pct = Some(r.pct);
 
+        // Once charging is on, the hysteresis carries it to the limit.
+        self.raised = !r.enabled
+            && r.pct < cfg.limit as u32
+            && self.last_limit.is_none_or(|l| cfg.limit >= l)
+            && (self.raised || self.last_limit.is_some_and(|l| cfg.limit > l));
+        self.last_limit = Some(cfg.limit);
+
         let want = if cfg.enabled
             && r.plugged == Some(false)
             && r.pct >= BATTERY_KEEP_OFF_MIN_PCT
@@ -688,7 +703,7 @@ impl Limiter {
             // wakes the console, even with a flat battery.
             true
         } else if cfg.enabled || self.we_disabled {
-            want_charging(cfg, r.pct, r.enabled, self.calib.pending)
+            want_charging(cfg, r.pct, r.enabled || self.raised, self.calib.pending)
         } else {
             // Limiter off and charging isn't ours: stay hands-off.
             r.enabled
