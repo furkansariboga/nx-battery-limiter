@@ -65,7 +65,8 @@ overlay is hidden or closed.
 Requires Docker with the `devkitpro/devkita64` image:
 
 ```
-docker run --rm -v "$PWD":/src -w /src devkitpro/devkita64 make -j8
+docker run --rm -v "$PWD":/src -w /src \
+  devkitpro/devkita64@sha256:1fc388c3a0d34bd2045a6dadcb1020e069d5f876a187fd705de14b4440c00282 make -j8
 ```
 
 Output: `charge-limiter.ovl` (also copied to `out/switch/.overlays/`). `make clean` removes the build files.
