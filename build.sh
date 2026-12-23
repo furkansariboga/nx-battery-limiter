@@ -7,7 +7,8 @@ cd "$(dirname "$0")"
 ( cd sysmodule && cargo nx build --release )
 # Debug variant with the SD event log and readable panic messages.
 ( cd sysmodule && CARGO_TARGET_DIR=target-log cargo nx build --release --features log )
-docker run --rm -v "$PWD/overlay:/src" -w /src devkitpro/devkita64 make -j8
+docker run --rm -v "$PWD/overlay:/src" -w /src \
+  devkitpro/devkita64@sha256:1fc388c3a0d34bd2045a6dadcb1020e069d5f876a187fd705de14b4440c00282 make -j8
 ( cd host-tests && cargo test --quiet )
 # The overlay's config.ini reader, on the same cases as the sysmodule's parser.
 if command -v c++ >/dev/null; then

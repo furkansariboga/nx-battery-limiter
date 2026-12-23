@@ -150,8 +150,8 @@ The basic limiting works on a Switch Lite and an OLED. The edge cases below have
 ```
 Output: `dist/charge-limiter-sd.zip`.
 
-* cargo-nx: `cargo install cargo-nx --git https://github.com/aarch64-switch-rs/cargo-nx`
-* `nx` is pinned to commit `5e0a67c`; libultrahand is vendored at commit `d4afd92`.
+* cargo-nx: `cargo install cargo-nx --git https://github.com/aarch64-switch-rs/cargo-nx --rev 0dfe4a3ca6de4dcb0dfabed7dbfe9cacbbe21fcc`
+* `nx` is pinned to commit `5e0a67c`; libultrahand is vendored at commit `d4afd92`; the devkitPro image is pinned by digest in `build.sh`.
 
 ## License
 
