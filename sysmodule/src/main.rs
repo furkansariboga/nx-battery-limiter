@@ -97,6 +97,8 @@ pub fn main() {
     let mut save_retry = SaveRetry::default();
     let mut last_read_tick = nx::arm::get_system_tick();
     let mut skipped_last_poll = false;
+    // This poll repeats one that got no usable reading.
+    let mut repeated = false;
     let mut wake = alarm::WakeAlarm::new();
     // Goes off BACKUP_AFTER_SECS after `wake`, in case `wake` woke the
     // console for too short a time to get a poll in.
@@ -168,9 +170,11 @@ pub fn main() {
         let span = now.wrapping_sub(before);
         let skip = span > READ_SPAN_TICKS && !skipped_last_poll;
         skipped_last_poll = skip;
+        let mut usable = false;
         if skip {
             log_event!(cfg, "psm reads took ~{} s (asleep?): poll skipped", span / 19_200_000);
         } else if let (Ok(pct), Ok(enabled)) = (pct, enabled) {
+            usable = true;
             // Time we couldn't watch since the last *successful* reading, so
             // a failed read right after waking doesn't hide the sleep. This
             // assumes the system tick keeps counting while asleep (the secure
@@ -261,7 +265,13 @@ pub fn main() {
             }
         }
 
-        let _ = svc::sleep_thread(POLL_NS);
+        // Without a usable reading, poll again right away (once): the console
+        // may only be awake for a moment, and one point from the limit the
+        // next wake-up can already be too late.
+        repeated = !usable && !repeated;
+        if !repeated {
+            let _ = svc::sleep_thread(POLL_NS);
+        }
     }
 }
 

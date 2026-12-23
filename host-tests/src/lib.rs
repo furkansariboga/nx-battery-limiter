@@ -458,6 +458,34 @@ mod tests {
     }
 
     #[test]
+    fn raising_the_limit_charges_to_the_new_one() {
+        let at = |limit| Config { calibrate_every: 0, limit, ..C80 };
+        let mut l = Limiter::new(Calib::default());
+        let mut c = true;
+        run(&mut l, at(80), 80, &mut c, true);
+        assert!(!c);
+        // One point higher: inside the hysteresis band, but asked for.
+        run(&mut l, at(81), 80, &mut c, true);
+        assert!(c);
+        run(&mut l, at(81), 81, &mut c, true);
+        assert!(!c);
+        // Normal hysteresis again afterwards.
+        run(&mut l, at(81), 80, &mut c, true);
+        assert!(!c);
+        // Raised on battery: remembered until the charger is back.
+        run(&mut l, at(82), 81, &mut c, false);
+        assert!(!c);
+        run(&mut l, at(82), 81, &mut c, true);
+        assert!(c);
+        run(&mut l, at(82), 82, &mut c, true);
+        assert!(!c);
+        // Raised and lowered again before it could act: no change.
+        run(&mut l, at(83), 81, &mut c, false);
+        run(&mut l, at(82), 81, &mut c, true);
+        assert!(!c);
+    }
+
+    #[test]
     fn full_day_cycle() {
         let mut charging = true;
         let mut l = Limiter::new(Calib::default());
@@ -837,6 +865,7 @@ mod sleep_sim {
         let end = hours * 3_600_000;
         let mut next_poll = 0u64;
         let mut skipped_last = false;
+        let mut repeated = false;
         while c.now < end {
             // The poll thread runs once its timer is up and the console is awake.
             if c.asleep || c.now < next_poll || !c.awake_for(1) {
@@ -873,13 +902,16 @@ mod sleep_sim {
                 }
                 if !skipped_last {
                     skipped_last = true;
-                    next_poll = c.now + MS_PER_POLL;
+                    repeated = !repeated;
+                    next_poll = if repeated { c.now } else { c.now + MS_PER_POLL };
                     continue;
                 }
                 skipped_last = false;
             }
-            // A psm read fails now and then: no decision, the fence stays.
-            if rng.range(0, 50) != 0 {
+            // A psm read fails now and then: no decision, the fence stays, and
+            // the poll is repeated once right away.
+            let usable = rng.range(0, 50) != 0;
+            if usable {
                 let gap = c.now - last_read;
                 last_read = c.now;
                 let r = Reading {
@@ -898,7 +930,8 @@ mod sleep_sim {
                 c.apply(0, op);
                 c.apply(1, plan.backup(delay));
             }
-            next_poll = c.now + MS_PER_POLL;
+            repeated = !usable && !repeated;
+            next_poll = if repeated { c.now } else { c.now + MS_PER_POLL };
         }
         (c.max_pct, c.alarm_wakes)
     }
@@ -973,7 +1006,8 @@ mod sleep_sim {
         // check has seen it.
         let w = World { plug_changes: true, ..BASE };
         let mut reached = 0;
-        for seed in 1..400u64 {
+        // The seeds at the end lose a reading one point from the limit.
+        for seed in (1..400u64).chain([2520, 3790, 4056, 4830, 5062, 6240, 7948]) {
             let (max_seen, _, limit) = run_below(seed, w);
             assert!(max_seen <= limit, "seed {}: reached {}% with limit {}%", seed, max_seen, limit);
             reached += (max_seen == limit) as u32;
@@ -1136,6 +1170,10 @@ mod sleep_sim {
     fn planner_arms_when_the_fence_failed() {
         let cfg = Config { enabled: true, limit: 80, calibrate_every: 0, log: false, limit_in_sleep: true };
         let mut plan = WakePlanner::new();
+        // Watched from the very first poll, even if its reading fails.
+        assert_eq!(plan.fence(cfg, false), AlarmOp::Arm(WAKE_FENCE_SECS));
+        plan.fence_result(true);
+        assert_eq!(plan.decide(None), AlarmOp::Cancel);
         assert_eq!(plan.fence(cfg, false), AlarmOp::Keep);
         assert_eq!(plan.decide(Some(MIN_WAKE_SECS)), AlarmOp::Arm(MIN_WAKE_SECS));
         assert_eq!(plan.fence(cfg, false), AlarmOp::Arm(WAKE_FENCE_SECS));
