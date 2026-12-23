@@ -46,6 +46,10 @@ pub fn write(args: fmt::Arguments) {
                 Ok(nf) => f = nf,
                 Err(_) => return,
             }
+            // Still full if it couldn't be deleted: don't grow it further.
+            if f.get_size().map(|s| s > MAX_SIZE).unwrap_or(true) {
+                return;
+            }
         }
         let _ = f.write_array::<u8, true>(&line.buf[..line.len]);
     }

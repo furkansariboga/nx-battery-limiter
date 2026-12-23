@@ -53,6 +53,11 @@ pub fn save_state(c: &Calib) -> bool {
     let data: [u8; STATE_LEN] = format_state(c);
     let _ = fs::create_directory("sdmc:/config");
     let _ = fs::create_directory(DIR);
+    // A swap that stopped halfway left the .tmp as the only copy: finish it
+    // before the .tmp is written again, so there is always one whole file.
+    if exists(STATE_TMP) && !exists(STATE_PATH) && fs::rename_file(STATE_TMP, STATE_PATH).is_err() {
+        return false;
+    }
     // Never write into a leftover .tmp that can't be deleted; retry later.
     if fs::remove_file(STATE_TMP).is_err() && exists(STATE_TMP) {
         return false;
