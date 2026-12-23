@@ -1033,6 +1033,11 @@ mod sleep_sim {
         assert_eq!(lim.wake_delay(cfg, &low, true), Some(MAX_WAKE_SECS));
         assert_eq!(lim.step(cfg, rd(50, true, false)).set_charging, Some(false));
         lim.applied(false);
+        // A low limit keeps it off further down, to half the limit.
+        let low_limit = Config { limit: 20, ..cfg };
+        assert_eq!(lim.step(low_limit, rd(10, false, false)).set_charging, None);
+        assert_eq!(lim.wake_delay(low_limit, &rd(10, false, false), false), Some(BATTERY_CHECK_SECS));
+        assert_eq!(lim.step(low_limit, rd(9, false, false)).set_charging, Some(true));
         // Back on the charger below the band: on again.
         assert_eq!(lim.step(cfg, rd(50, false, true)).set_charging, Some(true));
         lim.applied(true);
@@ -1214,6 +1219,18 @@ mod sleep_sim {
         // A reading starts over.
         assert_eq!(plan.decide(Some(600)), AlarmOp::Arm(600));
         assert_eq!(plan.fence(cfg, false), AlarmOp::Arm(WAKE_FENCE_SECS));
+        // Changed settings get a fence before any reading, even after none
+        // was wanted (limiter off) or the fence had given up.
+        assert_eq!(plan.decide(None), AlarmOp::Cancel);
+        plan.settings_changed();
+        for _ in 0..MAX_FENCES_WITHOUT_READING {
+            assert_eq!(plan.fence(cfg, false), AlarmOp::Arm(WAKE_FENCE_SECS));
+        }
+        assert_eq!(plan.fence(cfg, false), AlarmOp::Cancel);
+        plan.settings_changed();
+        assert_eq!(plan.fence(cfg, false), AlarmOp::Arm(WAKE_FENCE_SECS));
+        plan.settings_changed();
+        assert_eq!(plan.fence(Config { enabled: false, ..cfg }, false), AlarmOp::Cancel);
         // Settings that need no alarm cancel it at the fence straight away.
         for (c, cal) in [
             (Config { limit_in_sleep: false, ..cfg }, false),

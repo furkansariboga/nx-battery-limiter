@@ -188,6 +188,14 @@ pub const QUIET_CHECK_SECS: u32 = BATTERY_CHECK_SECS;
 /// runs flat (or a console shut down nearly empty) is never left with
 /// charging off; the alarm then follows the usual charging delay instead.
 pub const BATTERY_KEEP_OFF_MIN_PCT: u32 = 15;
+
+/// `BATTERY_KEEP_OFF_MIN_PCT`, but at most half the limit: just below a low
+/// limit, the charging delay would wake a console on battery every few
+/// minutes. The overlay's `pausedByLimiter` uses the same rule.
+pub fn keep_off_min_pct(cfg: Config) -> u32 {
+    BATTERY_KEEP_OFF_MIN_PCT.min(cfg.limit as u32 / 2)
+}
+
 /// Polls in a row without a usable reading (psm failing, or each one cut
 /// short by sleep) after which the safety alarm is dropped, so a console
 /// whose charger state we can no longer see isn't woken every 30 s forever.
@@ -354,6 +362,13 @@ impl WakePlanner {
             return AlarmOp::Cancel;
         }
         AlarmOp::Arm(WAKE_FENCE_SECS)
+    }
+
+    /// The settings (or a calibration request) just changed: whatever alarm is
+    /// set belongs to the old ones, so the next fence decides afresh.
+    pub fn settings_changed(&mut self) {
+        self.wanted = true;
+        self.undecided = 0;
     }
 
     /// Report whether the fence's `Arm` worked, for both alarms.
@@ -689,7 +704,7 @@ impl Limiter {
 
         let want = if cfg.enabled
             && r.plugged == Some(false)
-            && r.pct >= BATTERY_KEEP_OFF_MIN_PCT
+            && r.pct >= keep_off_min_pct(cfg)
             && sleep_limited(cfg, self.calib.pending)
         {
             // On battery, keep charging off: a charger connected while the
