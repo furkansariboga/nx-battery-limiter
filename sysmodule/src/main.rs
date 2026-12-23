@@ -68,8 +68,38 @@ pub fn initialize_heap(_hbl_heap: util::PointerAndSize) -> util::PointerAndSize 
 const POLL_NS: i64 = 5_000_000_000;
 /// One poll in system ticks (19.2 MHz).
 const POLL_TICKS: u64 = 5 * 19_200_000;
+/// How often, between polls, we check for changed settings. Short, so a
+/// change made just before the console goes to sleep still gets its alarm.
+const SETTINGS_NS: i64 = 1_000_000_000;
 /// psm reads that take longer than this (1 s) most likely spanned a sleep.
 const READ_SPAN_TICKS: u64 = 19_200_000;
+
+/// Reads the settings and the overlay's calibration requests. Returns true
+/// if anything changed; `save` is set if state.ini must be saved for it.
+fn check_settings(buf: &mut [u8; config::MAX_FILE], cfg: &mut Config, lim: &mut Limiter, save: &mut bool) -> bool {
+    let mut changed = false;
+    // Keep the last good config if the file is briefly missing (the overlay
+    // swaps it via rename) or malformed.
+    if let Some(c) = config::load(buf)
+        && c != *cfg
+    {
+        log_event!(c, "config: enabled={} limit={} every={} sleep={}",
+            c.enabled, c.limit, c.calibrate_every, c.limit_in_sleep);
+        *cfg = c;
+        changed = true;
+    }
+    if config::take_file(config::CALIBRATE_NOW_PATH) && lim.calib.request() {
+        log_event!(cfg, "calibration requested from overlay");
+        *save = true;
+        changed = true;
+    }
+    if config::take_file(config::CALIBRATE_CANCEL_PATH) && lim.calib.cancel() {
+        log_event!(cfg, "calibration cancelled from overlay");
+        *save = true;
+        changed = true;
+    }
+    changed
+}
 
 #[unsafe(no_mangle)]
 pub fn main() {
@@ -137,25 +167,12 @@ pub fn main() {
             AlarmOp::Keep => {}
         }
 
-        // Keep the last good config if the file is briefly missing (the
-        // overlay swaps it via rename) or malformed.
-        if let Some(c) = config::load(&mut buf) {
-            if c != cfg {
-                log_event!(c, "config: enabled={} limit={} every={} sleep={}",
-                    c.enabled, c.limit, c.calibrate_every, c.limit_in_sleep);
-            }
-            cfg = c;
+        // Changed settings need their own safety alarm: start over.
+        if check_settings(&mut buf, &mut cfg, &mut lim, &mut save_pending) {
+            plan.settings_changed();
+            continue;
         }
-
         let mut dirty = false;
-        if config::take_file(config::CALIBRATE_NOW_PATH) && lim.calib.request() {
-            log_event!(cfg, "calibration requested from overlay");
-            dirty = true;
-        }
-        if config::take_file(config::CALIBRATE_CANCEL_PATH) && lim.calib.cancel() {
-            log_event!(cfg, "calibration cancelled from overlay");
-            dirty = true;
-        }
 
         // Read the tick on both sides of the psm calls. If they took more
         // than a second, the console most likely went to sleep in between,
@@ -215,11 +232,13 @@ pub fn main() {
             // (wake from sleep, charger re-plug), so we never trust a cache.
             let mut charging = r.enabled;
             if let Some(want) = st.set_charging {
-                let res = if want {
+                let set = || if want {
                     psm.enable_battery_charging()
                 } else {
                     psm.disable_battery_charging()
                 };
+                // Try twice: the console may sleep before the next poll.
+                let res = set().or_else(|_| set());
                 log_event!(cfg, "charging {} at {}% (plugged={:?}) ok={}",
                     if want { "on" } else { "off" }, pct, r.plugged, res.is_ok());
                 if res.is_ok() {
@@ -269,8 +288,21 @@ pub fn main() {
         // may only be awake for a moment, and one point from the limit the
         // next wake-up can already be too late.
         repeated = !usable && !repeated;
-        if !repeated {
-            let _ = svc::sleep_thread(POLL_NS);
+        if repeated {
+            continue;
+        }
+        // Wait for the next poll, or until the settings change. Once the time
+        // is up (also after a sleep), poll before anything else.
+        let wait_start = nx::arm::get_system_tick();
+        loop {
+            let _ = svc::sleep_thread(SETTINGS_NS);
+            if nx::arm::get_system_tick().wrapping_sub(wait_start) >= POLL_TICKS {
+                break;
+            }
+            if check_settings(&mut buf, &mut cfg, &mut lim, &mut save_pending) {
+                plan.settings_changed();
+                break;
+            }
         }
     }
 }
