@@ -5,6 +5,7 @@
 // which reads sdmc:/config/nx-charge-limit/config.ini.
 #define TESLA_INIT_IMPL
 #include <tesla.hpp>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -39,6 +40,9 @@ bool g_log = false;           // only honoured by the sysmodule's log build
 bool g_limitInSleep = true;   // wake the console from sleep to stop charging at the limit
 bool g_cfgDirty = false;      // limit or calibrate_every changed, save pending (debounced)
 u64  g_cfgChangedAt = 0;
+// Set by onHide(), which libtesla may call from its input thread: everything
+// else here belongs to the main thread, which does the actual save.
+std::atomic<bool> g_saveNow{false};
 bool g_psmOk = false;
 
 // Status (refreshed ~1/s)
@@ -147,8 +151,12 @@ bool saveConfig() {
     return true;
 }
 
+// Saves a pending change before the overlay hides or closes. There may be no
+// later chance, so wait out the sysmodule reading the file (rename and remove
+// fail while it has it open).
 void flushPending() {
-    if (g_cfgDirty) saveConfig();
+    for (int i = 0; g_cfgDirty && !saveConfig() && i < 10; i++)
+        svcSleepThread(50'000'000);
 }
 
 void markDirty() {
@@ -416,7 +424,9 @@ public:
             if (!m_requested && now >= m_noticeUntil)
                 m_calibNowItem->setValue(g_calibPending && g_sysRunning ? "A: cancel" : "");
         }
-        if (g_cfgDirty && now - g_cfgChangedAt >= kDebounceNs) saveConfig();
+        // libtesla still draws a few fade-out frames after onHide().
+        if (g_saveNow.exchange(false)) flushPending();
+        else if (g_cfgDirty && now - g_cfgChangedAt >= kDebounceNs) saveConfig();
     }
 };
 
@@ -432,7 +442,7 @@ public:
         pmdmntExit();
         if (g_psmOk) psmExit();
     }
-    void onHide() override { flushPending(); }
+    void onHide() override { g_saveNow = true; }
     std::unique_ptr<tsl::Gui> loadInitialGui() override { return initially<MainGui>(); }
 };
 
