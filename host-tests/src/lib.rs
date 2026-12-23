@@ -615,10 +615,10 @@ mod tests {
         assert_eq!(wake_delay_secs(C80, 100, true, plugged, false, false), Some(MIN_WAKE_SECS));
         // Unknown charger state counts as plugged.
         assert_eq!(wake_delay_secs(C80, 79, true, None, false, false), Some(MIN_WAKE_SECS));
-        // Held (charging off on the charger): one check, unless known quiet.
+        // Held (charging off on the charger): a quick check, or a slow one if known quiet.
         assert_eq!(wake_delay_secs(C80, 80, false, plugged, false, false), Some(HELD_CHECK_SECS));
         assert_eq!(wake_delay_secs(C80, 79, false, None, false, false), Some(HELD_CHECK_SECS));
-        assert_eq!(wake_delay_secs(C80, 80, false, plugged, false, true), None);
+        assert_eq!(wake_delay_secs(C80, 80, false, plugged, false, true), Some(QUIET_CHECK_SECS));
         assert_eq!(wake_delay_secs(C80, 80, false, Some(false), false, false), Some(BATTERY_CHECK_SECS));
         // On battery: a slow check for a charger connected in sleep while
         // charging is kept off; the usual delay while it's on (low battery).
@@ -1005,6 +1005,13 @@ mod sleep_sim {
         // Not without the sleep feature, and not while calibrating.
         let no_sleep = Config { limit_in_sleep: false, ..cfg };
         assert_eq!(lim.step(no_sleep, rd(50, true, false)).set_charging, None);
+        // Never woken in sleep, so charging goes back on when unplugged, even
+        // at the limit; on the charger the limit applies again.
+        for pct in [79, 80, 100] {
+            assert_eq!(lim.step(no_sleep, rd(pct, false, false)).set_charging, Some(true));
+            assert_eq!(lim.step(no_sleep, rd(pct, true, false)).set_charging, None);
+        }
+        assert_eq!(lim.step(no_sleep, rd(80, true, true)).set_charging, Some(false));
         assert_eq!(lim.wake_delay(no_sleep, &rd(50, true, false), true), None);
         lim.calib.request();
         assert_eq!(lim.step(cfg, rd(50, true, false)).set_charging, None);
@@ -1020,26 +1027,56 @@ mod sleep_sim {
     }
 
     #[test]
-    fn settled_console_is_woken_once_then_left_alone() {
+    fn unplugging_and_replugging_in_sleep_is_noticed() {
+        // Held at the limit and quiet, then undocked and docked again, all
+        // while asleep: charging must resume, and still stop at the limit.
+        for seed in 1..50u64 {
+            for psm_on_at_plug in [false, true] {
+                let mut rng = Rng(seed);
+                let w = World { user_wakes: false, psm_on_at_plug, ..BASE };
+                let cfg = Config { enabled: true, limit: 80, calibrate_every: 0, log: false, limit_in_sleep: true };
+                let mut lim = Limiter::new(Calib::default());
+                let held = Reading { pct: 80, enabled: false, plugged: Some(true), unseen_polls: 0 };
+                lim.step(cfg, held);
+                lim.wake_delay(cfg, &held, false);
+                lim.step(cfg, Reading { unseen_polls: 12, ..held });
+                assert!(lim.sleep.held_quiet);
+                // The alarm that will notice the change must exist.
+                let secs = lim.wake_delay(cfg, &held, false).expect("no alarm while held and quiet");
+                assert!(secs <= BATTERY_CHECK_SECS);
+                // Unplugged at 80%, found on battery at 60%, docked again.
+                let unplugged = Reading { pct: 60, plugged: Some(false), unseen_polls: 360, ..held };
+                assert_eq!(lim.step(cfg, unplugged).set_charging, None);
+                assert_eq!(lim.wake_delay(cfg, &unplugged, false), Some(BATTERY_CHECK_SECS));
+                let s = Setup { limit: 80, start_milli_pct: 60_500, charging: psm_on_at_plug, plugged: true, awake_ms: 20_000 };
+                let (max_seen, _) = sim(&mut rng, w, s, 48);
+                assert_eq!(max_seen, 80, "seed {}", seed);
+            }
+        }
+    }
+
+    #[test]
+    fn settled_console_is_rarely_woken() {
         // Held at the limit, charging off, asleep for a day with nobody
-        // waking it: one check, then no more wake-ups.
+        // waking it: one quick check, then one every QUIET_CHECK_SECS.
+        let slow = 24 * 3_600 / QUIET_CHECK_SECS;
         for seed in 1..50u64 {
             let mut rng = Rng(seed);
             let s = Setup { limit: 80, start_milli_pct: 80_500, charging: false, plugged: true, awake_ms: 20_000 };
             let w = World { user_wakes: false, ..BASE };
             let (max_seen, wakes) = sim(&mut rng, w, s, 24);
             assert_eq!(max_seen, 80);
-            assert!(wakes <= 2, "seed {}: {} wake-ups", seed, wakes); // the check, maybe its backup
+            assert!((slow - 2..=2 * slow + 2).contains(&wakes), "seed {}: {} wake-ups", seed, wakes); // maybe with backups
         }
         // If psm turned charging on every time the console goes to sleep,
-        // the limit can't be held in sleep: the checks stop after
-        // MAX_HELD_CHECKS instead of waking the console all night.
+        // the limit can't be held in sleep: the quick checks stop after
+        // MAX_HELD_CHECKS instead of waking the console every minute.
         for seed in 1..50u64 {
             let mut rng = Rng(seed);
             let s = Setup { limit: 80, start_milli_pct: 80_500, charging: false, plugged: true, awake_ms: 20_000 };
             let w = World { user_wakes: false, psm_on_at_sleep: true, ..BASE };
             let (_, wakes) = sim(&mut rng, w, s, 24);
-            assert!(wakes <= 2 * MAX_HELD_CHECKS as u32, "seed {}: {} wake-ups", seed, wakes);
+            assert!(wakes <= 2 * (MAX_HELD_CHECKS as u32 + slow), "seed {}: {} wake-ups", seed, wakes);
         }
     }
 
@@ -1055,11 +1092,11 @@ mod sleep_sim {
         assert_eq!(st.set_charging, Some(false));
         lim.applied(false);
         assert_eq!(lim.wake_delay(cfg, &rd(80, true, 0), false), Some(HELD_CHECK_SECS));
-        // A sleep that kept charging off: quiet, no more alarms.
+        // A sleep that kept charging off: quiet, only slow checks.
         lim.step(cfg, rd(80, false, 20));
-        assert_eq!(lim.wake_delay(cfg, &rd(80, false, 20), false), None);
+        assert_eq!(lim.wake_delay(cfg, &rd(80, false, 20), false), Some(QUIET_CHECK_SECS));
         lim.step(cfg, rd(80, false, 0));
-        assert_eq!(lim.wake_delay(cfg, &rd(80, false, 0), false), None);
+        assert_eq!(lim.wake_delay(cfg, &rd(80, false, 0), false), Some(QUIET_CHECK_SECS));
         // Unplugged: forgotten.
         let off = Reading { plugged: Some(false), ..rd(80, false, 0) };
         lim.step(cfg, off);
@@ -1081,12 +1118,12 @@ mod sleep_sim {
             let st = lim.step(cfg, rd(81, true, 20));
             assert_eq!(st.set_charging, Some(false));
             lim.applied(false);
-            let want = if n < MAX_HELD_CHECKS { Some(HELD_CHECK_SECS) } else { None };
+            let want = if n < MAX_HELD_CHECKS { Some(HELD_CHECK_SECS) } else { Some(QUIET_CHECK_SECS) };
             assert_eq!(lim.wake_delay(cfg, &rd(81, true, 20), false), want, "check {}", n);
         }
         // Still given up while awake and held...
         lim.step(cfg, rd(81, false, 0));
-        assert_eq!(lim.wake_delay(cfg, &rd(81, false, 0), false), None);
+        assert_eq!(lim.wake_delay(cfg, &rd(81, false, 0), false), Some(QUIET_CHECK_SECS));
         // ...until it's unplugged.
         let off = Reading { plugged: Some(false), ..rd(81, false, 0) };
         lim.step(cfg, off);

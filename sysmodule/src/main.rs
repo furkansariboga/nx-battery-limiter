@@ -191,7 +191,7 @@ pub fn main() {
             let st = lim.step(cfg, r);
             match st.held_check {
                 None => {}
-                Some(true) => log_event!(cfg, "held check: charging stayed off in sleep, no more checks"),
+                Some(true) => log_event!(cfg, "held check: charging stayed off in sleep, next check in {} min", logic::QUIET_CHECK_SECS / 60),
                 Some(false) => log_event!(cfg, "held check: charging came back on in sleep ({} of {})",
                     lim.sleep.reenabled, logic::MAX_HELD_CHECKS),
             }

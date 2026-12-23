@@ -172,13 +172,18 @@ pub const WAKE_FENCE_SECS: u32 = MIN_WAKE_SECS;
 pub const BACKUP_AFTER_SECS: u32 = MIN_WAKE_SECS;
 /// Held at the limit on the charger (charging off): wake once this long into
 /// sleep to check that the system didn't turn charging back on as it went to
-/// sleep. If it did, keep checking at every sleep; if it didn't, stop
-/// (see `SleepWatch`). Two points at the fastest rate, at most.
+/// sleep. If it did, keep checking this soon at every sleep; if it didn't,
+/// only check every `QUIET_CHECK_SECS` (see `SleepWatch`). Two points at the fastest rate, at most.
 pub const HELD_CHECK_SECS: u32 = 2 * FAST_SECS_PER_POINT;
 /// On battery, charging is kept off (see `Limiter::step`) and the console is
 /// woken this often in sleep, so a charger connected while it sleeps starts
 /// charging within this time instead of never, and never unwatched.
 pub const BATTERY_CHECK_SECS: u32 = MAX_WAKE_SECS;
+/// Held at the limit and known to stay held in sleep: still wake this often,
+/// because the charger can be unplugged (and connected again) while asleep.
+/// Without it nothing would notice, and charging would stay off, down to a
+/// flat battery.
+pub const QUIET_CHECK_SECS: u32 = BATTERY_CHECK_SECS;
 /// ...but only down to this %. Below it charging stays on, so a battery that
 /// runs flat (or a console shut down nearly empty) is never left with
 /// charging off; the alarm then follows the usual charging delay instead.
@@ -218,9 +223,9 @@ pub fn wake_delay_secs(
         return Some(BATTERY_CHECK_SECS);
     }
     if !charging {
-        // Held at the limit: one check after falling asleep, unless an
-        // earlier sleep showed charging stays off.
-        return if held_quiet { None } else { Some(HELD_CHECK_SECS) };
+        // Held at the limit: check soon after falling asleep, or only now
+        // and then once an earlier sleep showed charging stays off.
+        return Some(if held_quiet { QUIET_CHECK_SECS } else { HELD_CHECK_SECS });
     }
     let limit = cfg.limit as u32;
     // At or above the limit with charging still on (turning it off failed):
@@ -231,24 +236,24 @@ pub fn wake_delay_secs(
 }
 
 /// Checks in a row that found charging turned back on during a sleep that
-/// began held at the limit, after which the checks stop (`SleepWatch`).
+/// began held at the limit, after which the quick checks stop (`SleepWatch`).
 /// If the system turns charging on every time the console goes to sleep,
 /// turning it off again can't hold the limit in sleep, and waking the console
 /// every minute all night would only slow the climb.
 pub const MAX_HELD_CHECKS: u8 = 5;
 
-/// Decides whether the console needs a check alarm while it's held at the
+/// Decides how soon the console needs a check alarm while it's held at the
 /// limit (on the charger, charging off). After each sleep that began held,
 /// the first reading shows whether charging stayed off and the battery
-/// didn't rise. If so, `held_quiet` is set and no more checks are needed.
-/// If not, keep checking, but only up to `MAX_HELD_CHECKS` times in a row.
+/// didn't rise. If so, `held_quiet` is set and only the slow checks remain.
+/// If not, keep checking soon, but only up to `MAX_HELD_CHECKS` times in a row.
 /// Leaving the held state outside of a sleep (unplugged, charging turned on
 /// by the limiter, settings changed) starts over.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SleepWatch {
     /// Held at the limit after the last poll.
     was_held: bool,
-    /// Sleep while held needs no check alarm.
+    /// Sleep while held needs only the slow check (`QUIET_CHECK_SECS`).
     pub held_quiet: bool,
     /// Sleeps in a row that began held and didn't stay held.
     pub reenabled: u8,
@@ -677,6 +682,11 @@ impl Limiter {
             // on the charger (awake, or woken by BATTERY_CHECK_SECS) turns
             // it on if the battery is below the limit.
             false
+        } else if cfg.enabled && r.plugged == Some(false) && !cfg.limit_in_sleep {
+            // On battery and never woken in sleep: leave charging on, or a
+            // charger connected in sleep would do nothing until someone
+            // wakes the console, even with a flat battery.
+            true
         } else if cfg.enabled || self.we_disabled {
             want_charging(cfg, r.pct, r.enabled, self.calib.pending)
         } else {
