@@ -1,7 +1,7 @@
 # Charge Limiter overlay
 
 Tesla/Ultrahand overlay (UI only) for the nx-charge-limit sysmodule.
-Name "Charge Limiter", author Asil, v1.1.0.
+Name "Charge Limiter", author Asil, v1.1.1.
 
 It shows battery %, charger state, whether the sysmodule
 (program id `0x420000000000BA77`) is running, and the battery calibration status. It also has a
@@ -12,6 +12,7 @@ It shows battery %, charger state, whether the sysmodule
 [charge_limit]
 calibrate_every=10
 log=0
+limit_in_sleep=1
 enabled=1
 limit=80
 ```
@@ -26,7 +27,8 @@ so a hand-edited file shows here the way the limiter applies it:
 
 - `enabled` must be 0 or 1 and `limit` 20-100. If either is missing or invalid, the whole file is
   ignored: the sysmodule keeps its last good settings (the defaults at boot: on, 80%, every 10
-  cycles), and the overlay shows the defaults.
+  cycles), and the overlay shows the defaults. The next change made in the overlay then
+  keeps the old file as `config.ini.bak`.
 - Only spaces, tabs and line endings around lines, keys and values are ignored, and a UTF-8 byte
   order mark at the very start of the file (some Windows editors write one).
 - Files of 160 bytes or more, or that aren't valid UTF-8, are ignored the same way.
@@ -63,7 +65,8 @@ overlay is hidden or closed.
 Requires Docker with the `devkitpro/devkita64` image:
 
 ```
-docker run --rm -v "$PWD":/src -w /src devkitpro/devkita64 make -j8
+docker run --rm -v "$PWD":/src -w /src \
+  devkitpro/devkita64@sha256:1fc388c3a0d34bd2045a6dadcb1020e069d5f876a187fd705de14b4440c00282 make -j8
 ```
 
 Output: `charge-limiter.ovl` (also copied to `out/switch/.overlays/`). `make clean` removes the build files.

@@ -1,6 +1,6 @@
 [package]
 name = "charge-limiter"
-version = "1.1.0"
+version = "1.1.1"
 authors = ["Asil"]
 license = "GPL-2.0-or-later"
 edition = "2024"
@@ -46,7 +46,8 @@ memory_region = 2
 program_id = "0x420000000000BA77"
 
 [package.metadata.nx.nsp.npdm.fs_access_control]
-flags = "0xFFFFFFFFFFFFFFFF"
+# SdCard: mount, read and write the SD card, nothing else.
+flags = "0x0000000000200000"
 
 [package.metadata.nx.nsp.npdm.service_access_control]
 accessed_services = ["psm", "fsp-srv", "set:sys", "lm", "time:al"]
