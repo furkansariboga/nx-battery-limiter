@@ -24,6 +24,9 @@ constexpr const char *kCalibCancelPath = "sdmc:/config/nx-charge-limit/calibrate
 using cfgparse::kCalibChoices;
 using cfgparse::kNumCalibChoices;
 using cfgparse::kDefaultCalibEvery;
+constexpr const char *kCfgBak  = "sdmc:/config/nx-charge-limit/config.ini.bak";
+// pm's "process not found": the only answer that means the sysmodule isn't running.
+constexpr Result kPmProcessNotFound = MAKERESULT(15, 1);
 constexpr int kMinLimit = 20, kMaxLimit = 100;
 constexpr u64 kNsPerSec = 1000000000ULL;
 constexpr u64 kDebounceNs = kNsPerSec / 2;
@@ -47,6 +50,8 @@ bool g_chargingOn = true;
 bool g_chargingOk = false;
 bool g_rescued = false;       // we re-enabled charging because the sysmodule wasn't running
 bool g_sysRunning = false;
+bool g_sysKnown = false;      // false if pm couldn't tell whether it's running
+bool g_cfgUnread = false;     // config.ini exists but couldn't be read or was rejected
 u64  g_chargedPoints = 0;     // from state.ini; 100 = one full cycle
 bool g_calibPending = false;  // from state.ini
 bool g_calibNowExists = false;
@@ -82,8 +87,13 @@ void loadConfig() {
     g_calibEvery = kDefaultCalibEvery;
     g_log = false;
     g_limitInSleep = true;
+    g_cfgUnread = false;
     FILE *f = openWithTmpFallback(kCfgPath, kCfgTmp);
-    if (!f) return;
+    if (!f) {
+        struct stat st;
+        g_cfgUnread = stat(kCfgPath, &st) == 0;
+        return;
+    }
     char buf[cfgparse::kMaxFile];
     const size_t n = fread(buf, 1, sizeof(buf), f);
     fclose(f);
@@ -94,6 +104,8 @@ void loadConfig() {
         g_calibEvery = c.calibEvery;
         g_log = c.log;
         g_limitInSleep = c.limitInSleep;
+    } else {
+        g_cfgUnread = true;
     }
 }
 
@@ -104,6 +116,10 @@ bool saveConfig() {
     g_cfgChangedAt = armTicksToNs(armGetSystemTick());
     mkdir("sdmc:/config", 0777);
     mkdir(kCfgDir, 0777);
+    // A swap that stopped halfway left the .tmp as the only copy: finish it
+    // before the .tmp is written again, so there is always one whole file.
+    struct stat st;
+    if (stat(kCfgPath, &st) != 0 && stat(kCfgTmp, &st) == 0 && rename(kCfgTmp, kCfgPath) != 0) return false;
     char buf[112];
     const int n = cfgparse::format(buf, sizeof(buf), cfgparse::Config{g_enabled, g_limit, g_calibEvery, g_log, g_limitInSleep});
     if (n <= 0 || n >= (int)sizeof(buf)) return false;
@@ -112,6 +128,15 @@ bool saveConfig() {
     bool ok = fwrite(buf, 1, n, f) == (size_t)n;
     ok = (fclose(f) == 0) && ok;
     if (!ok) { remove(kCfgTmp); return false; }
+    // We never got the settings out of the old file (the defaults were shown
+    // instead), so keep it as config.ini.bak rather than overwrite it.
+    if (g_cfgUnread) {
+        if (stat(kCfgPath, &st) == 0) {
+            remove(kCfgBak);
+            if (rename(kCfgPath, kCfgBak) != 0) return false;
+        }
+        g_cfgUnread = false;
+    }
     // FAT rename() fails if the destination exists, so drop it first.
     // Never delete the .tmp on failure: it may be the only copy left.
     if (rename(kCfgTmp, kCfgPath) != 0) {
@@ -168,8 +193,9 @@ void loadState() {
 // "Limit during sleep" on. Otherwise something else paused it.
 bool pausedByLimiter() {
     if (!g_sysRunning || !g_enabled || g_limit >= kMaxLimit || g_calibPending) return false;
-    // The sysmodule's BATTERY_KEEP_OFF_MIN_PCT: kept off on battery from 15%.
-    if (g_limitInSleep && g_chargerOk && !g_charger) return g_batteryOk && g_battery >= 15;
+    // On battery it's kept off from 15% (the sysmodule's
+    // BATTERY_KEEP_OFF_MIN_PCT), or left on with "Limit during sleep" off.
+    if (g_chargerOk && !g_charger) return g_limitInSleep && g_batteryOk && g_battery >= 15;
     return g_batteryOk && (int)g_battery + 2 > g_limit;
 }
 
@@ -183,7 +209,9 @@ bool touchFile(const char *path) {
 
 void refreshStatus() {
     u64 pid = 0;
-    g_sysRunning = R_SUCCEEDED(pmdmntGetProcessId(&pid, kSysmoduleTid)) && pid != 0;
+    const Result pidRc = pmdmntGetProcessId(&pid, kSysmoduleTid);
+    g_sysRunning = R_SUCCEEDED(pidRc) && pid != 0;
+    g_sysKnown = R_SUCCEEDED(pidRc) || pidRc == kPmProcessNotFound;
     if (g_psmOk) {
         g_batteryOk = R_SUCCEEDED(psmGetBatteryChargePercentage(&g_battery));
         PsmChargerType ct = PsmChargerType_Unconnected;
@@ -194,7 +222,8 @@ void refreshStatus() {
         g_chargingOn = on;
         // Safety net: if the limiter was stopped while charging was off
         // (killed, crashed, removed), nobody would ever turn it back on.
-        if (g_chargingOk && !on && !g_sysRunning && R_SUCCEEDED(psmEnableBatteryCharging())) {
+        // Not if pm couldn't tell: a running limiter would be overridden.
+        if (g_chargingOk && !on && g_sysKnown && !g_sysRunning && R_SUCCEEDED(psmEnableBatteryCharging())) {
             g_chargingOn = true;
             g_rescued = true;
         }
@@ -205,6 +234,18 @@ void refreshStatus() {
     struct stat st;
     g_calibNowExists = stat(kCalibNowPath, &st) == 0;
 }
+
+// libultrahand's slider doesn't update its text when a touch is dragged past
+// either end (it does save the value). Setting the value again fixes the text.
+class CalibTrackBar : public tsl::elm::NamedStepTrackBar {
+public:
+    using NamedStepTrackBar::NamedStepTrackBar;
+    bool onTouch(tsl::elm::TouchEvent event, s32 currX, s32 currY, s32 prevX, s32 prevY, s32 initialX, s32 initialY) override {
+        const bool handled = NamedStepTrackBar::onTouch(event, currX, currY, prevX, prevY, initialX, initialY);
+        setProgress(getProgress());
+        return handled;
+    }
+};
 
 class MainGui : public tsl::Gui {
     u64 m_lastRefresh = 0;
@@ -239,7 +280,7 @@ public:
             r->drawString(!g_chargerOk ? "?" : g_charger ? "Connected" : "Not connected", false, vx, y + 54, 18,
                           g_charger ? tsl::onTextColor : tsl::offTextColor);
             r->drawString("Sysmodule", false, lx, y + 82, 18, tsl::defaultTextColor);
-            r->drawString(g_sysRunning ? "Running" : "Not running", false, vx, y + 82, 18,
+            r->drawString(g_sysRunning ? "Running" : g_sysKnown ? "Not running" : "?", false, vx, y + 82, 18,
                           g_sysRunning ? tsl::onTextColor : tsl::warningTextColor);
             r->drawString("Charging", false, lx, y + 138, 18, tsl::defaultTextColor);
             const bool rescued = g_chargingOn && g_rescued;
@@ -296,7 +337,7 @@ public:
         }), 52);
 
         list->addItem(new tsl::elm::CategoryHeader("Battery calibration"));
-        auto *calSlider = new tsl::elm::NamedStepTrackBar("",
+        auto *calSlider = new CalibTrackBar("",
             {"Off", "5 cycles", "10 cycles", "20 cycles", "40 cycles"}, true, "Full charge every");
         calSlider->setProgress(calibIndex(g_calibEvery));
         calSlider->setValueChangedListener([](u16 v) {
@@ -314,7 +355,7 @@ public:
             if (!g_sysRunning) {
                 // Nothing would act on it until the next boot, so don't
                 // leave a request or cancel waiting that long.
-                showNotice("Not running");
+                showNotice(g_sysKnown ? "Not running" : "Failed");
                 return true;
             }
             if (g_calibPending) {
