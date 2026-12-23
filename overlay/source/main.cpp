@@ -5,6 +5,7 @@
 // which reads sdmc:/config/nx-charge-limit/config.ini.
 #define TESLA_INIT_IMPL
 #include <tesla.hpp>
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -43,6 +44,7 @@ u64  g_cfgChangedAt = 0;
 // Set by onHide(), which libtesla may call from its input thread: everything
 // else here belongs to the main thread, which does the actual save.
 std::atomic<bool> g_saveNow{false};
+bool g_reload = false;        // shown again: config.ini may have been edited meanwhile
 bool g_psmOk = false;
 
 // Status (refreshed ~1/s)
@@ -197,13 +199,12 @@ void loadState() {
 
 // Charging is off where the limiter would keep it off: running, enabled,
 // no calibration, and the battery at the limit or inside the 2-point band
-// below it (the sysmodule's HYSTERESIS), or on battery at 15% or more with
-// "Limit during sleep" on. Otherwise something else paused it.
+// below it (the sysmodule's HYSTERESIS), or on battery at 15% (or half the
+// limit, if lower) or more with "Limit during sleep" on. Otherwise something else paused it.
 bool pausedByLimiter() {
     if (!g_sysRunning || !g_enabled || g_limit >= kMaxLimit || g_calibPending) return false;
-    // On battery it's kept off from 15% (the sysmodule's
-    // BATTERY_KEEP_OFF_MIN_PCT), or left on with "Limit during sleep" off.
-    if (g_chargerOk && !g_charger) return g_limitInSleep && g_batteryOk && g_battery >= 15;
+    // On battery it's kept off from the sysmodule's keep_off_min_pct, or left on with "Limit during sleep" off.
+    if (g_chargerOk && !g_charger) return g_limitInSleep && g_batteryOk && (int)g_battery >= std::min(15, g_limit / 2);
     return g_batteryOk && (int)g_battery + 2 > g_limit;
 }
 
@@ -258,6 +259,9 @@ public:
 class MainGui : public tsl::Gui {
     u64 m_lastRefresh = 0;
     tsl::elm::ListItem *m_calibNowItem = nullptr;
+    tsl::elm::ToggleListItem *m_enabled = nullptr, *m_sleep = nullptr, *m_log = nullptr;
+    tsl::elm::StepTrackBar *m_limit = nullptr;
+    CalibTrackBar *m_calibEvery = nullptr;
     bool m_requested = false;
     u64 m_noticeUntil = 0;    // keep a notice ("Not running", "Failed") up until then
 
@@ -266,6 +270,17 @@ class MainGui : public tsl::Gui {
         m_requested = false;
         m_calibNowItem->setValue(text);
         m_noticeUntil = armTicksToNs(armGetSystemTick()) + 3 * kNsPerSec;
+    }
+
+    // Reads config.ini again and shows what changed.
+    void reloadConfig() {
+        const bool enabled = g_enabled, sleep = g_limitInSleep, log = g_log;
+        loadConfig();
+        if (g_enabled != enabled) m_enabled->setState(g_enabled);
+        if (g_limitInSleep != sleep) m_sleep->setState(g_limitInSleep);
+        if (g_log != log) m_log->setState(g_log);
+        m_limit->setProgress(g_limit - kMinLimit);
+        m_calibEvery->setProgress(calibIndex(g_calibEvery));
     }
 
 public:
@@ -318,7 +333,7 @@ public:
             g_enabled = s;
             saveConfig();  // also flushes any pending slider value
         });
-        list->addItem(toggle);
+        list->addItem(m_enabled = toggle);
 
         auto *slider = new tsl::elm::StepTrackBar("", kMaxLimit - kMinLimit + 1, false, true, "Max charge:", "%");
         slider->setRange(kMinLimit, kMaxLimit);
@@ -331,14 +346,14 @@ public:
                 markDirty();
             }
         });
-        list->addItem(slider);
+        list->addItem(m_limit = slider);
 
         auto *sleepToggle = new tsl::elm::ToggleListItem("Limit during sleep", g_limitInSleep);
         sleepToggle->setStateChangedListener([](bool s) {
             g_limitInSleep = s;
             saveConfig();
         });
-        list->addItem(sleepToggle);
+        list->addItem(m_sleep = sleepToggle);
         list->addItem(new tsl::elm::CustomDrawer([](tsl::gfx::Renderer *r, s32 x, s32 y, s32 w, s32 h) {
             r->drawString("Briefly wakes the console while it sleeps", false, x + 20, y + 22, 15, tsl::offTextColor);
             r->drawString("on the charger, to stop at the limit.", false, x + 20, y + 42, 15, tsl::offTextColor);
@@ -355,7 +370,7 @@ public:
                 markDirty();
             }
         });
-        list->addItem(calSlider);
+        list->addItem(m_calibEvery = calSlider);
 
         m_calibNowItem = new tsl::elm::ListItem("Charge to full now");
         m_calibNowItem->setClickListener([this](u64 keys) {
@@ -395,7 +410,7 @@ public:
             g_log = s;
             saveConfig();
         });
-        list->addItem(logToggle);
+        list->addItem(m_log = logToggle);
         list->addItem(new tsl::elm::CustomDrawer([](tsl::gfx::Renderer *r, s32 x, s32 y, s32 w, s32 h) {
             r->drawString("Needs the log build of the sysmodule.", false, x + 20, y + 22, 15, tsl::offTextColor);
             r->drawString("Writes /config/nx-charge-limit/log.txt", false, x + 20, y + 42, 15, tsl::offTextColor);
@@ -424,6 +439,9 @@ public:
             if (!m_requested && now >= m_noticeUntil)
                 m_calibNowItem->setValue(g_calibPending && g_sysRunning ? "A: cancel" : "");
         }
+        // An unsaved change made here wins over the file.
+        if (g_reload && !g_cfgDirty) reloadConfig();
+        g_reload = false;
         // libtesla still draws a few fade-out frames after onHide().
         if (g_saveNow.exchange(false)) flushPending();
         else if (g_cfgDirty && now - g_cfgChangedAt >= kDebounceNs) saveConfig();
@@ -442,6 +460,7 @@ public:
         pmdmntExit();
         if (g_psmOk) psmExit();
     }
+    void onShow() override { g_reload = true; }
     void onHide() override { g_saveNow = true; }
     std::unique_ptr<tsl::Gui> loadInitialGui() override { return initially<MainGui>(); }
 };
