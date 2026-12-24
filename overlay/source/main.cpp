@@ -86,13 +86,9 @@ FILE *openWithTmpFallback(const char *path, const char *tmp) {
 
 // Reads config.ini with the sysmodule's own rules (config_parse.hpp), so a
 // hand-edited file shows here exactly as the limiter applies it. A missing or
-// rejected file shows the defaults, which is what the limiter uses at boot.
+// rejected file changes nothing, as in the limiter: that leaves the settings
+// read before, or the defaults if there are none.
 void loadConfig() {
-    g_enabled = true;
-    g_limit = 80;
-    g_calibEvery = kDefaultCalibEvery;
-    g_log = false;
-    g_limitInSleep = true;
     g_cfgUnread = false;
     FILE *f = openWithTmpFallback(kCfgPath, kCfgTmp);
     if (!f) {
@@ -134,7 +130,7 @@ bool saveConfig() {
     bool ok = fwrite(buf, 1, n, f) == (size_t)n;
     ok = (fclose(f) == 0) && ok;
     if (!ok) { remove(kCfgTmp); return false; }
-    // We never got the settings out of the old file (the defaults were shown
+    // We never got the settings out of the old file (others were shown
     // instead), so keep it as config.ini.bak rather than overwrite it.
     if (g_cfgUnread) {
         if (stat(kCfgPath, &st) == 0) {
@@ -166,10 +162,9 @@ void markDirty() {
     g_cfgChangedAt = armTicksToNs(armGetSystemTick());
 }
 
-// Reads the sysmodule's state.ini; missing/invalid -> charged_points=0, calib_pending=0.
+// Reads the sysmodule's state.ini. Missing or invalid (say, read in the middle
+// of a save) keeps what was read before; at first that's 0 and not pending.
 void loadState() {
-    g_chargedPoints = 0;
-    g_calibPending = false;
     FILE *f = openWithTmpFallback(kStatePath, kStateTmp);
     if (!f) return;
     char line[64];

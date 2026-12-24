@@ -1,7 +1,7 @@
 # Charge Limiter overlay
 
 Tesla/Ultrahand overlay (UI only) for the nx-charge-limit sysmodule.
-Name "Charge Limiter", author Asil, v1.1.2.
+Name "Charge Limiter", author Asil, v1.1.3.
 
 It shows battery %, charger state, whether the sysmodule
 (program id `0x420000000000BA77`) is running, and the battery calibration status. It also has a
@@ -27,7 +27,7 @@ so a hand-edited file shows here the way the limiter applies it:
 
 - `enabled` must be 0 or 1 and `limit` 20-100. If either is missing or invalid, the whole file is
   ignored: the sysmodule keeps its last good settings (the defaults at boot: on, 80%, every 10
-  cycles), and the overlay shows the defaults. The next change made in the overlay then
+  cycles), and the overlay shows the last settings it read, or the defaults. The next change made in the overlay then
   keeps the old file as `config.ini.bak`.
 - Only spaces, tabs and line endings around lines, keys and values are ignored, and a UTF-8 byte
   order mark at the very start of the file (some Windows editors write one).

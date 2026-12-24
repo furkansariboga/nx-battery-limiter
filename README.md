@@ -52,7 +52,7 @@ The console stays on the whole time and only needs one restart at the end.
 
 ### After installing
 
-Open the Ultrahand menu (default: L + D-pad Down + R3) and select **Charge Limiter**. The limiter is on at 80% until you change it. Settings live in `sdmc:/config/nx-charge-limit/config.ini`. If the overlay can't read that file, it shows the defaults, and your next change keeps the old file as `config.ini.bak`.
+Open the Ultrahand menu (default: L + D-pad Down + R3) and select **Charge Limiter**. The limiter is on at 80% until you change it. Settings live in `sdmc:/config/nx-charge-limit/config.ini`. If the overlay can't read that file, it shows the last settings it read (or the defaults), and your next change keeps the old file as `config.ini.bak`.
 
 ### Updating
 
@@ -87,8 +87,8 @@ A sysmodule can't run while the console sleeps, so on its own it couldn't stop c
 * Each poll first sets a 30-second safety alarm (and its backup) before anything else, so if the console falls back asleep before the poll is done, it wakes again shortly instead of charging on unwatched.
 * **Held at the limit** (charging off, on the charger): the console is woken once, a minute into sleep, to check that the system didn't turn charging back on as it went to sleep. If charging stayed off, it is then only woken every 30 minutes, to notice a charger that was unplugged or connected while it slept, until something changes (unplugged, charging resumed, settings changed). If it was back on, the limiter turns it off and checks again at the next sleep, up to 5 times in a row. After that it only checks every 30 minutes, because then the system turns charging on at every sleep and the limit can't be held in sleep this way. The log build says which happened (`held check:` lines).
 * **On battery** (from 15% up, or from half the limit if that is lower), the limiter keeps charging switched off, and the console is woken every 30 minutes in sleep. So if you plug in or dock a console that is asleep, it doesn't charge unwatched: it starts charging at the next check (within 30 minutes) and is then limited as above. Below that, charging is left on, so a battery that runs flat never has charging off, and the alarm instead follows the charging rule above, as if a charger could be connected any moment. Plugged in while awake, charging starts within 5 s. The overlay shows "Paused by limiter" on battery. If the system turns charging on by itself when a charger is connected, it could charge unwatched until that check; the log build's `system turned charging back on` lines show whether it does.
-* **During a calibration charge** to 100% there is nothing to stop, but on the charger the console is still woken every 30 minutes, so the calibration can finish while it sleeps.
-* No alarm is set when there is nothing to do: limiter off or at 100%, or calibrating on battery.
+* **During a calibration charge** to 100% there is nothing to stop, but the console is still woken every 30 minutes, so the calibration can finish while it sleeps, also if the charger is connected only then.
+* No alarm is set when there is nothing to do: limiter off or at 100%.
 * If the alarm service can't be used (for example no free session), the limiter works as before and tries again later, waiting longer each time.
 * If the battery can't be read for 12 polls in a row, the safety alarm is dropped, so the console isn't woken every 30 seconds with nothing to go on. The next good reading decides again.
 

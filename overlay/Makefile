@@ -23,7 +23,7 @@ include $(DEVKITPRO)/libnx/switch_rules
 # NO_NACP: if set to anything, no .nacp file is generated.
 APP_TITLE	:= Charge Limiter
 APP_AUTHOR	:= Asil
-APP_VERSION	:= 1.1.2
+APP_VERSION	:= 1.1.3
 TARGET		:= charge-limiter
 BUILD		:= build
 SOURCES		:= source

@@ -692,8 +692,8 @@ mod tests {
         // charging is kept off; the usual delay while it's on (low battery).
         // No alarm: calibrating, limiter off, 100%, feature off.
         assert_eq!(wake_delay_secs(C80, 70, true, Some(false), false, false), Some(9 * FAST_SECS_PER_POINT));
-        assert_eq!(wake_delay_secs(C80, 70, true, Some(false), true, false), None);
-        // Calibrating on the charger: only a slow check whether it's done.
+        // Calibrating: only a slow check whether it's done, also on battery.
+        assert_eq!(wake_delay_secs(C80, 70, true, Some(false), true, false), Some(CALIB_CHECK_SECS));
         assert_eq!(wake_delay_secs(C80, 70, true, plugged, true, false), Some(CALIB_CHECK_SECS));
         assert_eq!(wake_delay_secs(Config { limit_in_sleep: false, ..C80 }, 70, true, plugged, true, false), None);
         assert_eq!(wake_delay_secs(Config { enabled: false, ..C80 }, 70, true, plugged, false, false), None);
@@ -1143,18 +1143,19 @@ mod sleep_sim {
         // calibration is over, and the limit back, before anyone unplugs it.
         let cfg = Config { enabled: true, limit: 80, calibrate_every: 10, log: false, limit_in_sleep: true };
         let mut lim = Limiter::new(Calib { pending: true, ..Default::default() });
-        let mut r = Reading { pct: 80, enabled: true, plugged: Some(true), unseen_polls: 0 };
+        // Put to sleep on battery, connected right after.
+        let mut r = Reading { pct: 80, enabled: true, plugged: Some(false), unseen_polls: 0 };
         let mut secs = 0;
         while lim.calib.pending {
             assert_eq!(lim.step(cfg, r).set_charging, if lim.calib.pending { None } else { Some(false) });
-            let delay = lim.wake_delay(cfg, &r, lim.calib.pending).expect("no alarm on the charger");
+            let delay = lim.wake_delay(cfg, &r, lim.calib.pending).expect("no alarm while calibrating");
             if !lim.calib.pending {
                 break;
             }
             secs += delay;
             assert!(secs < 5 * 3_600, "not finished in sleep");
             // A point every 2 minutes.
-            r = Reading { pct: (r.pct + delay / 120).min(100), unseen_polls: delay / 5, ..r };
+            r = Reading { pct: (r.pct + delay / 120).min(100), unseen_polls: delay / 5, plugged: Some(true), ..r };
         }
         assert_eq!(r.pct, 100);
     }
