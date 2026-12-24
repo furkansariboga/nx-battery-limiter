@@ -23,7 +23,7 @@ include $(DEVKITPRO)/libnx/switch_rules
 # NO_NACP: if set to anything, no .nacp file is generated.
 APP_TITLE	:= Charge Limiter
 APP_AUTHOR	:= Asil
-APP_VERSION	:= 1.1.1
+APP_VERSION	:= 1.1.2
 TARGET		:= charge-limiter
 BUILD		:= build
 SOURCES		:= source
@@ -206,7 +206,8 @@ $(OUTPUT).ovl: $(OUTPUT).elf $(OUTPUT).nacp
 
 $(OUTPUT).elf: $(OFILES)
 
-$(OFILES_SRC): $(HFILES_BIN)
+# Also on this file, which sets APP_VERSION: a new version must not keep the old text.
+$(OFILES_SRC): $(HFILES_BIN) $(TOPDIR)/Makefile
 
 #---------------------------------------------------------------------------------
 # you need a rule like this for each extension you use as binary data

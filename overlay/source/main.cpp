@@ -314,7 +314,8 @@ public:
             r->drawString(cs, false, vx, y + 138, 18,
                           rescued ? tsl::warningTextColor : g_chargingOn ? tsl::onTextColor : tsl::offTextColor);
             r->drawString("Calibration", false, lx, y + 110, 18, tsl::defaultTextColor);
-            if (g_calibPending) snprintf(b, sizeof(b), "In progress");
+            if (g_sysKnown && !g_sysRunning && (g_calibPending || g_calibNowExists)) snprintf(b, sizeof(b), "Waiting");
+            else if (g_calibPending) snprintf(b, sizeof(b), "In progress");
             else if (g_calibNowExists) snprintf(b, sizeof(b), "Requested");
             else if (g_calibEvery == 0) snprintf(b, sizeof(b), "Off");
             else {
@@ -355,8 +356,8 @@ public:
         });
         list->addItem(m_sleep = sleepToggle);
         list->addItem(new tsl::elm::CustomDrawer([](tsl::gfx::Renderer *r, s32 x, s32 y, s32 w, s32 h) {
-            r->drawString("Briefly wakes the console while it sleeps", false, x + 20, y + 22, 15, tsl::offTextColor);
-            r->drawString("on the charger, to stop at the limit.", false, x + 20, y + 42, 15, tsl::offTextColor);
+            r->drawString("Briefly wakes the console while it sleeps,", false, x + 20, y + 22, 15, tsl::offTextColor);
+            r->drawString("also on battery, to keep to the limit.", false, x + 20, y + 42, 15, tsl::offTextColor);
         }), 52);
 
         list->addItem(new tsl::elm::CategoryHeader("Battery calibration"));

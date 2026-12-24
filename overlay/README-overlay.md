@@ -1,7 +1,7 @@
 # Charge Limiter overlay
 
 Tesla/Ultrahand overlay (UI only) for the nx-charge-limit sysmodule.
-Name "Charge Limiter", author Asil, v1.1.1.
+Name "Charge Limiter", author Asil, v1.1.2.
 
 It shows battery %, charger state, whether the sysmodule
 (program id `0x420000000000BA77`) is running, and the battery calibration status. It also has a
@@ -51,8 +51,8 @@ until the next boot.
 The overlay reads `sdmc:/config/nx-charge-limit/state.ini` once per second (or `state.ini.tmp` if
 `state.ini` is missing because a save was cut short, as the sysmodule does). The sysmodule writes it
 (`[state]` with `charged_points`, `calib_pending`, `calib_manual` and `calib_sessions`); the
-overlay uses the first two. The Calibration status row shows "In progress", "Requested", "Off" or
-"Due in X.X cycles". The Charging row shows "Allowed", "Paused by limiter" (held at the limit),
+overlay uses the first two. The Calibration status row shows "In progress", "Requested",
+"Waiting" (either of these, but the sysmodule isn't running), "Off" or "Due in X.X cycles". The Charging row shows "Allowed", "Paused by limiter" (held at the limit),
 "Paused" (off for another reason) or "Turned back on" (the overlay re-enabled charging because the
 sysmodule had stopped).
 

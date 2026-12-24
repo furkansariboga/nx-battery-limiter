@@ -87,7 +87,8 @@ A sysmodule can't run while the console sleeps, so on its own it couldn't stop c
 * Each poll first sets a 30-second safety alarm (and its backup) before anything else, so if the console falls back asleep before the poll is done, it wakes again shortly instead of charging on unwatched.
 * **Held at the limit** (charging off, on the charger): the console is woken once, a minute into sleep, to check that the system didn't turn charging back on as it went to sleep. If charging stayed off, it is then only woken every 30 minutes, to notice a charger that was unplugged or connected while it slept, until something changes (unplugged, charging resumed, settings changed). If it was back on, the limiter turns it off and checks again at the next sleep, up to 5 times in a row. After that it only checks every 30 minutes, because then the system turns charging on at every sleep and the limit can't be held in sleep this way. The log build says which happened (`held check:` lines).
 * **On battery** (from 15% up, or from half the limit if that is lower), the limiter keeps charging switched off, and the console is woken every 30 minutes in sleep. So if you plug in or dock a console that is asleep, it doesn't charge unwatched: it starts charging at the next check (within 30 minutes) and is then limited as above. Below that, charging is left on, so a battery that runs flat never has charging off, and the alarm instead follows the charging rule above, as if a charger could be connected any moment. Plugged in while awake, charging starts within 5 s. The overlay shows "Paused by limiter" on battery. If the system turns charging on by itself when a charger is connected, it could charge unwatched until that check; the log build's `system turned charging back on` lines show whether it does.
-* No alarm is set when there is nothing to stop: limiter off or at 100%, or during a calibration charge to 100%.
+* **During a calibration charge** to 100% there is nothing to stop, but on the charger the console is still woken every 30 minutes, so the calibration can finish while it sleeps.
+* No alarm is set when there is nothing to do: limiter off or at 100%, or calibrating on battery.
 * If the alarm service can't be used (for example no free session), the limiter works as before and tries again later, waiting longer each time.
 * If the battery can't be read for 12 polls in a row, the safety alarm is dropped, so the console isn't woken every 30 seconds with nothing to go on. The next good reading decides again.
 
@@ -102,7 +103,7 @@ The percentage you see is the fuel gauge's own reading. We never write to the ga
 * The sysmodule counts how much it has charged (100 points = 1 full cycle). Every *N* cycles (Off, 5, 10, 20 or 40; default 10) it lets the battery charge to 100%.
 * After it reaches 100%, it stays plugged in at 100% for 20 minutes so the charger finishes and the gauge can re-learn. Only time with charging allowed counts. Time asleep counts too if the console was plugged in with charging allowed when it went to sleep and wakes up still plugged in at 100%, but only the part after the battery could have been full: if it went to sleep below 100%, 3 minutes per missing point come off first (a 1-minute nap at 100% counts as 1 minute). Sleeping on battery starts the 20 minutes over. A single 99% reading doesn't restart the 20 minutes. After that, the normal limit applies again. The console runs from the charger until the battery falls below the limit.
 * **Charge to full now** in the overlay starts a calibration right away. Press it again while it's in progress to cancel. It needs the sysmodule running; if it isn't, the button shows "Not running" and does nothing.
-* Setting calibration to Off cancels a scheduled calibration and restarts the count, like the cancel button, so switching it back on doesn't bring the cancelled one straight back. One you started with **Charge to full now** still runs. A pending calibration is also dropped after 5 plug-ins without finishing, so the limit can never stay off for long. Booting while plugged in counts as a plug-in, and the count survives reboots.
+* Setting calibration to Off cancels a scheduled calibration and restarts the count, like the cancel button, so switching it back on doesn't bring the cancelled one straight back. One you started with **Charge to full now** still runs. A pending calibration is also dropped after 5 plug-ins, or 24 hours of charging, without finishing (for example if the gauge never shows 100%), so the limit can never stay off for long. Booting while plugged in counts as a plug-in, and the count survives reboots.
 * Only real charging is counted: plugged in, charging allowed, and at most 2% per 5 s, including time asleep (so a big rise after sleep counts). Gauge wobble around the limit doesn't count.
 * Any full charge you do yourself (limiter off or set to 100%) also resets the counter, once the battery has been at 100% on the charger for 20 minutes.
 * If you unplug before the 20 minutes are up, the calibration stays pending and continues the next time you plug in.
@@ -114,14 +115,14 @@ There are two builds. The normal SD zip contains the small one.
 
 | Build | Code + data + heap | + 16 KiB stack | `.nsp` |
 |---|---|---|---|
-| **Normal** (default) | 88 KiB | 104 KiB | 43 KiB |
-| **Log build** (`--features log`) | 132 KiB | 148 KiB | 66 KiB |
+| **Normal** (default) | 88 KiB | 104 KiB | 44 KiB |
+| **Log build** (`--features log`) | 132 KiB | 148 KiB | 67 KiB |
 
 The memory sizes are what the system maps for the process, in whole 4 KiB pages.
 
 The normal build has no text formatting at all: a crash just re-enables charging and exits without a message. It uses a 16 KiB heap instead of 32 KiB. The log build adds readable crash messages (to the system log) and an optional event log on the SD card.
 
-The overlay is 460 KiB on disk and only uses memory while the Ultrahand menu is open.
+The overlay is 464 KiB on disk and only uses memory while the Ultrahand menu is open.
 
 ## Debug log
 

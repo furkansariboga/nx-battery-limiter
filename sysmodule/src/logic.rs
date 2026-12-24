@@ -184,7 +184,10 @@ pub const BATTERY_CHECK_SECS: u32 = MAX_WAKE_SECS;
 /// Without it nothing would notice, and charging would stay off, down to a
 /// flat battery.
 pub const QUIET_CHECK_SECS: u32 = BATTERY_CHECK_SECS;
-/// ...but only down to this %. Below it charging stays on, so a battery that
+/// Calibrating on the charger: wake this often in sleep to see whether it is
+/// done.
+pub const CALIB_CHECK_SECS: u32 = MAX_WAKE_SECS;
+/// `BATTERY_CHECK_SECS` applies only down to this %. Below it charging stays on, so a battery that
 /// runs flat (or a console shut down nearly empty) is never left with
 /// charging off; the alarm then follows the usual charging delay instead.
 pub const BATTERY_KEEP_OFF_MIN_PCT: u32 = 15;
@@ -206,7 +209,12 @@ pub const MAX_FENCES_WITHOUT_READING: u8 = 24;
 /// Is the limiter in charge of sleep at all? (Not: limiter off, no limit,
 /// the feature switched off, or a calibration that wants 100% anyway.)
 pub fn sleep_limited(cfg: Config, calibrating: bool) -> bool {
-    cfg.enabled && cfg.limit < 100 && cfg.limit_in_sleep && !calibrating
+    may_wake(cfg) && !calibrating
+}
+
+/// May the console be woken from sleep at all with these settings?
+pub fn may_wake(cfg: Config) -> bool {
+    cfg.enabled && cfg.limit < 100 && cfg.limit_in_sleep
 }
 
 /// How long the console may sleep before it must be woken to check the
@@ -221,8 +229,14 @@ pub fn wake_delay_secs(
     calibrating: bool,
     held_quiet: bool,
 ) -> Option<u32> {
-    if !sleep_limited(cfg, calibrating) {
+    if !may_wake(cfg) {
         return None;
+    }
+    if calibrating {
+        // Nothing to stop, but look now and then on the charger, or a
+        // calibration that finishes in sleep goes unseen if the charger is
+        // unplugged before the console wakes, night after night.
+        return if plugged == Some(false) { None } else { Some(CALIB_CHECK_SECS) };
     }
     // On battery with charging off: check now and then for a charger
     // connected in sleep. (With charging on, low battery, the usual delay
@@ -346,15 +360,14 @@ impl WakePlanner {
     /// Start of a poll: re-arm the short safety alarm if one is wanted, the
     /// main alarm to `Arm(secs)` and the backup to `secs + BACKUP_AFTER_SECS`
     /// (a fence that went off with no poll must have a backup behind it too).
-    /// `Cancel` is for both. Uses the config and calibration state from the
-    /// end of the last poll.
-    pub fn fence(&mut self, cfg: Config, calibrating: bool) -> AlarmOp {
+    /// `Cancel` is for both. Uses the config from the end of the last poll.
+    pub fn fence(&mut self, cfg: Config) -> AlarmOp {
         self.fenced = false;
         if !self.wanted {
             return AlarmOp::Keep;
         }
         self.undecided = self.undecided.saturating_add(1);
-        if self.undecided > MAX_FENCES_WITHOUT_READING || !sleep_limited(cfg, calibrating) {
+        if self.undecided > MAX_FENCES_WITHOUT_READING || !may_wake(cfg) {
             // Nothing to go on for too long, or nothing to watch any more
             // (settings changed): stop waking the console. The next usable
             // reading decides afresh.
@@ -423,6 +436,11 @@ pub const HOLD_GRACE_POLLS: u8 = 3;
 /// dropped, so the limit can never stay off indefinitely. The count is
 /// saved, so it carries over reboots (booting while plugged in counts).
 pub const MAX_PENDING_SESSIONS: u8 = 5;
+/// The same for a console that stays docked: a pending calibration is also
+/// dropped after this much time on the charger with charging allowed, because
+/// a gauge that stops at 99% or a charger too weak to fill the battery would
+/// never finish it. 24 hours at a 5 s poll.
+pub const MAX_PENDING_POLLS: u32 = 24 * 720;
 /// Largest rise in % that counts as charge per 5 s poll, including time we
 /// couldn't watch (see `Reading::unseen_polls`). Bigger jumps are gauge glitches.
 pub const MAX_POINTS_PER_POLL: u32 = 2;
@@ -470,6 +488,9 @@ pub struct Calib {
     pub misses: u8,
     /// Plug-ins seen while pending. Persisted.
     pub sessions: u8,
+    /// Polls spent on the charger with charging allowed while pending. Not
+    /// persisted.
+    pub pending_polls: u32,
     /// Was the charger connected at the previous poll? Not persisted.
     pub was_plugged: bool,
     /// Was charging allowed after the previous poll, including a change the
@@ -509,6 +530,7 @@ impl Calib {
         self.pending = true;
         self.manual = true;
         self.sessions = 0;
+        self.pending_polls = 0;
         changed
     }
 
@@ -519,6 +541,7 @@ impl Calib {
         self.pending = false;
         self.manual = false;
         self.sessions = 0;
+        self.pending_polls = 0;
         self.charged_points = 0;
         self.hold = 0;
         self.unsaved = false;
@@ -530,6 +553,7 @@ impl Calib {
         self.manual = false;
         self.charged_points = 0;
         self.sessions = 0;
+        self.pending_polls = 0;
     }
 
     /// Advance one poll. Returns (persisted state changed, event).
@@ -638,6 +662,16 @@ impl Calib {
                 self.hold = 0;
             }
         }
+
+        // On the charger for a day without getting to (or staying at) 100%.
+        if self.pending && plugged && r.enabled {
+            let elapsed = if charging_throughout { r.unseen_polls.max(1) } else { 1 };
+            self.pending_polls = self.pending_polls.saturating_add(elapsed);
+            if self.pending_polls >= MAX_PENDING_POLLS && self.hold == 0 {
+                self.finish();
+                return (true, CalibEvent::TimedOut);
+            }
+        }
         (dirty, ev)
     }
 }
@@ -723,6 +757,11 @@ impl Limiter {
             // Limiter off and charging isn't ours: stay hands-off.
             r.enabled
         };
+        if cfg.enabled && !want && !r.enabled {
+            // Already off, and we want it off: ours to hand back, also when
+            // the call that turned it off seemed to fail.
+            self.we_disabled = true;
+        }
         let set_charging = if want != r.enabled { Some(want) } else { None };
         Step { set_charging, dirty, calib_event, system_reenabled, held_check }
     }

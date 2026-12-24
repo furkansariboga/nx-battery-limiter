@@ -149,7 +149,7 @@ pub fn main() {
         // further down.
         wake.begin_poll();
         backup.begin_poll();
-        match plan.fence(cfg, lim.calib.pending) {
+        match plan.fence(cfg) {
             AlarmOp::Arm(secs) => {
                 let ok = wake.arm(secs) & backup.arm(secs + logic::BACKUP_AFTER_SECS);
                 plan.fence_result(ok);
@@ -225,7 +225,8 @@ pub fn main() {
                 CalibEvent::Started => log_event!(cfg, "calibration started at {}%", pct),
                 CalibEvent::Finished => log_event!(cfg, "calibration finished"),
                 CalibEvent::Cancelled => log_event!(cfg, "calibration cancelled (set to Off)"),
-                CalibEvent::TimedOut => log_event!(cfg, "calibration given up after {} plug-ins", logic::MAX_PENDING_SESSIONS),
+                CalibEvent::TimedOut => log_event!(cfg, "calibration given up at {}% (over {} plug-ins or {} h on the charger)",
+                    pct, logic::MAX_PENDING_SESSIONS, logic::MAX_PENDING_POLLS / 720),
             }
 
             // Re-asserted every poll: psm can turn charging back on by itself
