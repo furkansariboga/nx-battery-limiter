@@ -118,8 +118,14 @@ impl WakeAlarm {
     }
 
     /// Wake the console `secs` seconds from now (replacing any earlier time).
-    /// Returns false if it couldn't be set; the caller retries next poll.
+    /// Returns false if it couldn't be set; the caller retries next poll. A
+    /// failure is tried once more right away, with a fresh alarm object: the
+    /// console may sleep before the next poll, with nothing to wake it.
     pub fn arm(&mut self, secs: u32) -> bool {
+        self.try_arm(secs) || self.try_arm(secs)
+    }
+
+    fn try_arm(&mut self, secs: u32) -> bool {
         if !self.ensure() {
             return false;
         }
