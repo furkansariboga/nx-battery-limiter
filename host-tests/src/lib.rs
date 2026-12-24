@@ -331,6 +331,46 @@ mod tests {
     }
 
     #[test]
+    fn pending_times_out_on_a_dock_that_never_fills() {
+        // Docked for good with a gauge that stops at 99%.
+        let mut c = Calib { pending: true, was_plugged: true, was_charging: true, ..Default::default() };
+        for _ in 0..MAX_PENDING_POLLS - 1 {
+            assert_eq!(c.tick(C80, Some(99), rd(99, true, true)).1, CalibEvent::None);
+        }
+        // Not in the middle of a hold at 100%, though.
+        assert_eq!(c.tick(C80, Some(99), rd(100, true, true)).1, CalibEvent::None);
+        for _ in 1..HOLD_GRACE_POLLS {
+            assert_eq!(c.tick(C80, Some(99), rd(99, true, true)).1, CalibEvent::None);
+        }
+        assert_eq!(c.tick(C80, Some(99), rd(99, true, true)), (true, CalibEvent::TimedOut));
+        assert!(!c.pending);
+        // Time on battery doesn't count; time asleep on the charger does.
+        c.request();
+        assert_eq!(c.pending_polls, 0);
+        c.tick(C80, Some(99), Reading { unseen_polls: MAX_PENDING_POLLS, ..rd(90, true, false) });
+        assert!(c.pending);
+        c.tick(C80, Some(90), rd(90, true, true));
+        let (_, ev) = c.tick(C80, Some(90), Reading { unseen_polls: MAX_PENDING_POLLS, ..rd(99, true, true) });
+        assert_eq!(ev, CalibEvent::TimedOut);
+        // A long sleep that ended full finishes instead.
+        c.request();
+        let (_, ev) = c.tick(C80, Some(90), Reading { unseen_polls: MAX_PENDING_POLLS, ..rd(100, true, true) });
+        assert_eq!(ev, CalibEvent::Finished);
+    }
+
+    #[test]
+    fn charging_turned_off_by_a_lost_call_is_handed_back() {
+        // The call to turn charging off worked, but its reply was lost, so
+        // `applied` never ran.
+        let mut l = Limiter::new(Calib::default());
+        l.step(C80, rd(79, true, true));
+        assert_eq!(l.step(C80, rd(80, true, true)).set_charging, Some(false));
+        assert_eq!(l.step(C80, rd(80, false, true)).set_charging, None);
+        let off = Config { enabled: false, ..C80 };
+        assert_eq!(l.step(off, rd(80, false, true)).set_charging, Some(true));
+    }
+
+    #[test]
     fn setting_off_cancels_scheduled_but_not_manual() {
         let off = Config { calibrate_every: 0, ..C80 };
         let mut c = Calib { pending: true, ..Default::default() };

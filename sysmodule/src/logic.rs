@@ -423,6 +423,11 @@ pub const HOLD_GRACE_POLLS: u8 = 3;
 /// dropped, so the limit can never stay off indefinitely. The count is
 /// saved, so it carries over reboots (booting while plugged in counts).
 pub const MAX_PENDING_SESSIONS: u8 = 5;
+/// The same for a console that stays docked: a pending calibration is also
+/// dropped after this much time on the charger with charging allowed, because
+/// a gauge that stops at 99% or a charger too weak to fill the battery would
+/// never finish it. 24 hours at a 5 s poll.
+pub const MAX_PENDING_POLLS: u32 = 24 * 720;
 /// Largest rise in % that counts as charge per 5 s poll, including time we
 /// couldn't watch (see `Reading::unseen_polls`). Bigger jumps are gauge glitches.
 pub const MAX_POINTS_PER_POLL: u32 = 2;
@@ -470,6 +475,9 @@ pub struct Calib {
     pub misses: u8,
     /// Plug-ins seen while pending. Persisted.
     pub sessions: u8,
+    /// Polls spent on the charger with charging allowed while pending. Not
+    /// persisted.
+    pub pending_polls: u32,
     /// Was the charger connected at the previous poll? Not persisted.
     pub was_plugged: bool,
     /// Was charging allowed after the previous poll, including a change the
@@ -509,6 +517,7 @@ impl Calib {
         self.pending = true;
         self.manual = true;
         self.sessions = 0;
+        self.pending_polls = 0;
         changed
     }
 
@@ -519,6 +528,7 @@ impl Calib {
         self.pending = false;
         self.manual = false;
         self.sessions = 0;
+        self.pending_polls = 0;
         self.charged_points = 0;
         self.hold = 0;
         self.unsaved = false;
@@ -530,6 +540,7 @@ impl Calib {
         self.manual = false;
         self.charged_points = 0;
         self.sessions = 0;
+        self.pending_polls = 0;
     }
 
     /// Advance one poll. Returns (persisted state changed, event).
@@ -638,6 +649,16 @@ impl Calib {
                 self.hold = 0;
             }
         }
+
+        // On the charger for a day without getting to (or staying at) 100%.
+        if self.pending && plugged && r.enabled {
+            let elapsed = if charging_throughout { r.unseen_polls.max(1) } else { 1 };
+            self.pending_polls = self.pending_polls.saturating_add(elapsed);
+            if self.pending_polls >= MAX_PENDING_POLLS && self.hold == 0 {
+                self.finish();
+                return (true, CalibEvent::TimedOut);
+            }
+        }
         (dirty, ev)
     }
 }
@@ -723,6 +744,11 @@ impl Limiter {
             // Limiter off and charging isn't ours: stay hands-off.
             r.enabled
         };
+        if cfg.enabled && !want && !r.enabled {
+            // Already off, and we want it off: ours to hand back, also when
+            // the call that turned it off seemed to fail.
+            self.we_disabled = true;
+        }
         let set_charging = if want != r.enabled { Some(want) } else { None };
         Step { set_charging, dirty, calib_event, system_reenabled, held_check }
     }
