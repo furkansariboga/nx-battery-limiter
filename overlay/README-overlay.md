@@ -51,8 +51,8 @@ until the next boot.
 The overlay reads `sdmc:/config/nx-charge-limit/state.ini` once per second (or `state.ini.tmp` if
 `state.ini` is missing because a save was cut short, as the sysmodule does). The sysmodule writes it
 (`[state]` with `charged_points`, `calib_pending`, `calib_manual` and `calib_sessions`); the
-overlay uses the first two. The Calibration status row shows "In progress", "Requested", "Off" or
-"Due in X.X cycles". The Charging row shows "Allowed", "Paused by limiter" (held at the limit),
+overlay uses the first two. The Calibration status row shows "In progress", "Requested",
+"Waiting" (either of these, but the sysmodule isn't running), "Off" or "Due in X.X cycles". The Charging row shows "Allowed", "Paused by limiter" (held at the limit),
 "Paused" (off for another reason) or "Turned back on" (the overlay re-enabled charging because the
 sysmodule had stopped).
 
