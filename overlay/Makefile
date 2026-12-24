@@ -206,7 +206,8 @@ $(OUTPUT).ovl: $(OUTPUT).elf $(OUTPUT).nacp
 
 $(OUTPUT).elf: $(OFILES)
 
-$(OFILES_SRC): $(HFILES_BIN)
+# Also on this file, which sets APP_VERSION: a new version must not keep the old text.
+$(OFILES_SRC): $(HFILES_BIN) $(TOPDIR)/Makefile
 
 #---------------------------------------------------------------------------------
 # you need a rule like this for each extension you use as binary data

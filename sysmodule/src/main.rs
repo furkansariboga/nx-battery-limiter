@@ -149,7 +149,7 @@ pub fn main() {
         // further down.
         wake.begin_poll();
         backup.begin_poll();
-        match plan.fence(cfg, lim.calib.pending) {
+        match plan.fence(cfg) {
             AlarmOp::Arm(secs) => {
                 let ok = wake.arm(secs) & backup.arm(secs + logic::BACKUP_AFTER_SECS);
                 plan.fence_result(ok);

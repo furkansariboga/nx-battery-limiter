@@ -692,7 +692,10 @@ mod tests {
         // charging is kept off; the usual delay while it's on (low battery).
         // No alarm: calibrating, limiter off, 100%, feature off.
         assert_eq!(wake_delay_secs(C80, 70, true, Some(false), false, false), Some(9 * FAST_SECS_PER_POINT));
-        assert_eq!(wake_delay_secs(C80, 70, true, plugged, true, false), None);
+        assert_eq!(wake_delay_secs(C80, 70, true, Some(false), true, false), None);
+        // Calibrating on the charger: only a slow check whether it's done.
+        assert_eq!(wake_delay_secs(C80, 70, true, plugged, true, false), Some(CALIB_CHECK_SECS));
+        assert_eq!(wake_delay_secs(Config { limit_in_sleep: false, ..C80 }, 70, true, plugged, true, false), None);
         assert_eq!(wake_delay_secs(Config { enabled: false, ..C80 }, 70, true, plugged, false, false), None);
         assert_eq!(wake_delay_secs(Config { limit: 100, ..C80 }, 70, true, plugged, false, false), None);
         assert_eq!(wake_delay_secs(Config { limit_in_sleep: false, ..C80 }, 70, true, plugged, false, false), None);
@@ -920,7 +923,7 @@ mod sleep_sim {
                 continue;
             }
             // Fence first.
-            let op = plan.fence(cfg, lim.calib.pending);
+            let op = plan.fence(cfg);
             c.apply(0, op);
             match op {
                 AlarmOp::Arm(secs) => {
@@ -1135,6 +1138,28 @@ mod sleep_sim {
     }
 
     #[test]
+    fn calibration_finishes_in_sleep() {
+        // Asleep on the charger all night, woken only by the alarms: the
+        // calibration is over, and the limit back, before anyone unplugs it.
+        let cfg = Config { enabled: true, limit: 80, calibrate_every: 10, log: false, limit_in_sleep: true };
+        let mut lim = Limiter::new(Calib { pending: true, ..Default::default() });
+        let mut r = Reading { pct: 80, enabled: true, plugged: Some(true), unseen_polls: 0 };
+        let mut secs = 0;
+        while lim.calib.pending {
+            assert_eq!(lim.step(cfg, r).set_charging, if lim.calib.pending { None } else { Some(false) });
+            let delay = lim.wake_delay(cfg, &r, lim.calib.pending).expect("no alarm on the charger");
+            if !lim.calib.pending {
+                break;
+            }
+            secs += delay;
+            assert!(secs < 5 * 3_600, "not finished in sleep");
+            // A point every 2 minutes.
+            r = Reading { pct: (r.pct + delay / 120).min(100), unseen_polls: delay / 5, ..r };
+        }
+        assert_eq!(r.pct, 100);
+    }
+
+    #[test]
     fn settled_console_is_rarely_woken() {
         // Held at the limit, charging off, asleep for a day with nobody
         // waking it: one quick check, then one every QUIET_CHECK_SECS.
@@ -1216,33 +1241,33 @@ mod sleep_sim {
         let cfg = Config { enabled: true, limit: 80, calibrate_every: 0, log: false, limit_in_sleep: true };
         let mut plan = WakePlanner::new();
         // Watched from the very first poll, even if its reading fails.
-        assert_eq!(plan.fence(cfg, false), AlarmOp::Arm(WAKE_FENCE_SECS));
+        assert_eq!(plan.fence(cfg), AlarmOp::Arm(WAKE_FENCE_SECS));
         plan.fence_result(true);
         assert_eq!(plan.decide(None), AlarmOp::Cancel);
-        assert_eq!(plan.fence(cfg, false), AlarmOp::Keep);
+        assert_eq!(plan.fence(cfg), AlarmOp::Keep);
         assert_eq!(plan.decide(Some(MIN_WAKE_SECS)), AlarmOp::Arm(MIN_WAKE_SECS));
-        assert_eq!(plan.fence(cfg, false), AlarmOp::Arm(WAKE_FENCE_SECS));
+        assert_eq!(plan.fence(cfg), AlarmOp::Arm(WAKE_FENCE_SECS));
         plan.fence_result(false);
         assert_eq!(plan.decide(Some(WAKE_FENCE_SECS)), AlarmOp::Arm(WAKE_FENCE_SECS));
         // With the fence set, the same delay needs no second call...
-        assert_eq!(plan.fence(cfg, false), AlarmOp::Arm(WAKE_FENCE_SECS));
+        assert_eq!(plan.fence(cfg), AlarmOp::Arm(WAKE_FENCE_SECS));
         plan.fence_result(true);
         assert_eq!(plan.decide(Some(WAKE_FENCE_SECS)), AlarmOp::Keep);
         // ...but a longer one does, and none cancels.
-        assert_eq!(plan.fence(cfg, false), AlarmOp::Arm(WAKE_FENCE_SECS));
+        assert_eq!(plan.fence(cfg), AlarmOp::Arm(WAKE_FENCE_SECS));
         plan.fence_result(true);
         assert_eq!(plan.decide(Some(600)), AlarmOp::Arm(600));
-        assert_eq!(plan.fence(cfg, false), AlarmOp::Arm(WAKE_FENCE_SECS));
+        assert_eq!(plan.fence(cfg), AlarmOp::Arm(WAKE_FENCE_SECS));
         plan.fence_result(true);
         assert_eq!(plan.decide(None), AlarmOp::Cancel);
-        assert_eq!(plan.fence(cfg, false), AlarmOp::Keep);
+        assert_eq!(plan.fence(cfg), AlarmOp::Keep);
         // The backup follows the delay, and the fence's backup is kept.
         assert_eq!(plan.backup(Some(600)), AlarmOp::Arm(600 + BACKUP_AFTER_SECS));
         assert_eq!(plan.backup(None), AlarmOp::Cancel);
-        assert_eq!(plan.fence(cfg, false), AlarmOp::Keep);
+        assert_eq!(plan.fence(cfg), AlarmOp::Keep);
         assert_eq!(plan.decide(Some(WAKE_FENCE_SECS)), AlarmOp::Arm(WAKE_FENCE_SECS));
         assert_eq!(plan.backup(Some(WAKE_FENCE_SECS)), AlarmOp::Arm(WAKE_FENCE_SECS + BACKUP_AFTER_SECS));
-        assert_eq!(plan.fence(cfg, false), AlarmOp::Arm(WAKE_FENCE_SECS));
+        assert_eq!(plan.fence(cfg), AlarmOp::Arm(WAKE_FENCE_SECS));
         plan.fence_result(true);
         assert_eq!(plan.decide(Some(WAKE_FENCE_SECS)), AlarmOp::Keep);
         assert_eq!(plan.backup(Some(WAKE_FENCE_SECS)), AlarmOp::Keep);
@@ -1250,36 +1275,35 @@ mod sleep_sim {
         // No usable reading for too long: the fence gives up.
         assert_eq!(plan.decide(Some(600)), AlarmOp::Arm(600));
         for _ in 0..MAX_FENCES_WITHOUT_READING {
-            assert_eq!(plan.fence(cfg, false), AlarmOp::Arm(WAKE_FENCE_SECS));
+            assert_eq!(plan.fence(cfg), AlarmOp::Arm(WAKE_FENCE_SECS));
             plan.fence_result(true);
         }
-        assert_eq!(plan.fence(cfg, false), AlarmOp::Cancel);
+        assert_eq!(plan.fence(cfg), AlarmOp::Cancel);
         assert!(!plan.wanted);
-        assert_eq!(plan.fence(cfg, false), AlarmOp::Keep);
+        assert_eq!(plan.fence(cfg), AlarmOp::Keep);
         // A reading starts over.
         assert_eq!(plan.decide(Some(600)), AlarmOp::Arm(600));
-        assert_eq!(plan.fence(cfg, false), AlarmOp::Arm(WAKE_FENCE_SECS));
+        assert_eq!(plan.fence(cfg), AlarmOp::Arm(WAKE_FENCE_SECS));
         // Changed settings get a fence before any reading, even after none
         // was wanted (limiter off) or the fence had given up.
         assert_eq!(plan.decide(None), AlarmOp::Cancel);
         plan.settings_changed();
         for _ in 0..MAX_FENCES_WITHOUT_READING {
-            assert_eq!(plan.fence(cfg, false), AlarmOp::Arm(WAKE_FENCE_SECS));
+            assert_eq!(plan.fence(cfg), AlarmOp::Arm(WAKE_FENCE_SECS));
         }
-        assert_eq!(plan.fence(cfg, false), AlarmOp::Cancel);
+        assert_eq!(plan.fence(cfg), AlarmOp::Cancel);
         plan.settings_changed();
-        assert_eq!(plan.fence(cfg, false), AlarmOp::Arm(WAKE_FENCE_SECS));
+        assert_eq!(plan.fence(cfg), AlarmOp::Arm(WAKE_FENCE_SECS));
         plan.settings_changed();
-        assert_eq!(plan.fence(Config { enabled: false, ..cfg }, false), AlarmOp::Cancel);
+        assert_eq!(plan.fence(Config { enabled: false, ..cfg }), AlarmOp::Cancel);
         // Settings that need no alarm cancel it at the fence straight away.
-        for (c, cal) in [
-            (Config { limit_in_sleep: false, ..cfg }, false),
-            (Config { enabled: false, ..cfg }, false),
-            (Config { limit: 100, ..cfg }, false),
-            (cfg, true),
+        for c in [
+            Config { limit_in_sleep: false, ..cfg },
+            Config { enabled: false, ..cfg },
+            Config { limit: 100, ..cfg },
         ] {
             assert_eq!(plan.decide(Some(600)), AlarmOp::Arm(600));
-            assert_eq!(plan.fence(c, cal), AlarmOp::Cancel);
+            assert_eq!(plan.fence(c), AlarmOp::Cancel);
             assert!(!plan.wanted);
         }
     }
