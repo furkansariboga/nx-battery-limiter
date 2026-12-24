@@ -115,14 +115,14 @@ There are two builds. The normal SD zip contains the small one.
 
 | Build | Code + data + heap | + 16 KiB stack | `.nsp` |
 |---|---|---|---|
-| **Normal** (default) | 88 KiB | 104 KiB | 43 KiB |
-| **Log build** (`--features log`) | 132 KiB | 148 KiB | 66 KiB |
+| **Normal** (default) | 88 KiB | 104 KiB | 44 KiB |
+| **Log build** (`--features log`) | 132 KiB | 148 KiB | 67 KiB |
 
 The memory sizes are what the system maps for the process, in whole 4 KiB pages.
 
 The normal build has no text formatting at all: a crash just re-enables charging and exits without a message. It uses a 16 KiB heap instead of 32 KiB. The log build adds readable crash messages (to the system log) and an optional event log on the SD card.
 
-The overlay is 460 KiB on disk and only uses memory while the Ultrahand menu is open.
+The overlay is 464 KiB on disk and only uses memory while the Ultrahand menu is open.
 
 ## Debug log
 
