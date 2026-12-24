@@ -184,8 +184,7 @@ pub const BATTERY_CHECK_SECS: u32 = MAX_WAKE_SECS;
 /// Without it nothing would notice, and charging would stay off, down to a
 /// flat battery.
 pub const QUIET_CHECK_SECS: u32 = BATTERY_CHECK_SECS;
-/// Calibrating on the charger: wake this often in sleep to see whether it is
-/// done.
+/// Calibrating: wake this often in sleep to see whether it is done.
 pub const CALIB_CHECK_SECS: u32 = MAX_WAKE_SECS;
 /// `BATTERY_CHECK_SECS` applies only down to this %. Below it charging stays on, so a battery that
 /// runs flat (or a console shut down nearly empty) is never left with
@@ -233,10 +232,11 @@ pub fn wake_delay_secs(
         return None;
     }
     if calibrating {
-        // Nothing to stop, but look now and then on the charger, or a
-        // calibration that finishes in sleep goes unseen if the charger is
-        // unplugged before the console wakes, night after night.
-        return if plugged == Some(false) { None } else { Some(CALIB_CHECK_SECS) };
+        // Nothing to stop, but look now and then, or a calibration that
+        // finishes in sleep goes unseen if the charger is unplugged before
+        // the console wakes, night after night. On battery too: the charger
+        // is often connected only once the console is asleep.
+        return Some(CALIB_CHECK_SECS);
     }
     // On battery with charging off: check now and then for a charger
     // connected in sleep. (With charging on, low battery, the usual delay
