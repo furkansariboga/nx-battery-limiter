@@ -52,7 +52,7 @@ The console stays on the whole time and only needs one restart at the end.
 
 ### After installing
 
-Open the Ultrahand menu (default: L + D-pad Down + R3) and select **Charge Limiter**. The limiter is on at 80% until you change it. Settings live in `sdmc:/config/nx-charge-limit/config.ini`. If the overlay can't read that file, it shows the defaults, and your next change keeps the old file as `config.ini.bak`.
+Open the Ultrahand menu (default: L + D-pad Down + R3) and select **Charge Limiter**. The limiter is on at 80% until you change it. Settings live in `sdmc:/config/nx-charge-limit/config.ini`. If the overlay can't read that file, it shows the last settings it read (or the defaults), and your next change keeps the old file as `config.ini.bak`.
 
 ### Updating
 
